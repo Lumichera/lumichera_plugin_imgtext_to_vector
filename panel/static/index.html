@@ -1,0 +1,599 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>图文转向量 · External 本地管理面板</title>
+  <link rel="icon" href="/icon.png" />
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --primary: #38bdf8;
+      --primary-hover: #0ea5e9;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+      --input: #0b1220;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .wrap { max-width: 1180px; margin: 0 auto; padding: 24px 18px 48px; }
+    header {
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+      margin-bottom: 20px; padding-bottom: 14px; border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand img { width: 36px; height: 36px; border-radius: 8px; }
+    .brand h1 { margin: 0; font-size: 20px; }
+    .brand small { color: var(--muted); display: block; font-size: 12px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+      padding: 18px; display: flex; flex-direction: column; gap: 12px;
+    }
+    .card.full { grid-column: 1 / -1; }
+    h2 { margin: 0; font-size: 15px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .badge {
+      display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+      background: #334155; color: var(--text);
+    }
+    .badge.ok { background: rgba(34,197,94,.2); color: #86efac; }
+    .badge.warn { background: rgba(245,158,11,.2); color: #fcd34d; }
+    .badge.err { background: rgba(239,68,68,.2); color: #fca5a5; }
+    .kv { display: grid; grid-template-columns: 120px 1fr; gap: 6px 10px; font-size: 13px; }
+    .kv .k { color: var(--muted); }
+    .kv .v { word-break: break-all; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+    label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+    input[type="text"], input[type="number"], select {
+      background: var(--input); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 8px 10px; font-size: 13px; width: 100%;
+    }
+    input[type="checkbox"] { transform: scale(1.1); }
+    .chk { flex-direction: row; align-items: center; gap: 8px; color: var(--text); padding-top: 16px; }
+    button {
+      background: #334155; color: var(--text); border: 1px solid #475569; border-radius: 8px;
+      padding: 6px 12px; font-size: 12px; cursor: pointer; font-weight: 500;
+    }
+    button:hover { background: #475569; }
+    button.primary { background: var(--primary); color: #082f49; border-color: var(--primary); }
+    button.primary:hover { background: var(--primary-hover); }
+    button.danger { background: rgba(239,68,68,.18); color: #fca5a5; border-color: rgba(239,68,68,.4); }
+    button.danger:hover { background: rgba(239,68,68,.3); }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    .toast {
+      padding: 10px 14px; border-radius: 8px; font-size: 13px; margin-bottom: 14px; display: none;
+      border: 1px solid var(--border); background: #1e293b;
+    }
+    .toast.show { display: block; }
+    .toast.ok { border-color: rgba(34,197,94,.5); background: rgba(34,197,94,.12); color: #bbf7d0; }
+    .toast.err { border-color: rgba(239,68,68,.5); background: rgba(239,68,68,.12); color: #fecaca; }
+    .warn-box {
+      padding: 10px 12px; border-radius: 8px; font-size: 12px;
+      background: rgba(245,158,11,.15); border: 1px solid rgba(245,158,11,.4); color: #fde68a;
+    }
+    .err-box {
+      padding: 10px 12px; border-radius: 8px; font-size: 13px; margin-bottom: 14px;
+      background: rgba(239,68,68,.15); border: 1px solid rgba(239,68,68,.5); color: #fecaca;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 500; }
+    .logs {
+      background: #020617; border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px; height: 220px; overflow: auto;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; white-space: pre-wrap;
+    }
+    .hint { color: var(--muted); font-size: 12px; margin: 0; }
+    .sub { color: var(--muted); font-size: 11px; margin-top: 2px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <img src="/icon.png" alt="icon" />
+        <div>
+          <h1>图文转向量 · External 服务管理面板</h1>
+          <small id="subTitle">External 架构（Manifest 单一身份源 · LumicheraPluginImgTextToVector）</small>
+        </div>
+      </div>
+      <div class="row">
+        <button class="primary" onclick="act('/api/service/start')">启动服务</button>
+        <button onclick="act('/api/service/restart')">重启</button>
+        <button class="danger" onclick="act('/api/service/stop')">先注销并停止</button>
+      </div>
+    </header>
+
+    <div id="manifestErr" class="err-box" style="display:none"></div>
+    <div id="toast" class="toast"></div>
+
+    <div class="grid">
+      <section class="card">
+        <h2>
+          <span>Manifest 只读身份源</span>
+          <span id="manifestBadge" class="badge">校验中</span>
+        </h2>
+        <p class="hint">注册身份、类型、版本、协议和图标严格只读自 <code>lumichera_plugin_imgtext_to_vector/manifest.json</code>，面板配置不可覆盖。</p>
+        <div class="kv">
+          <div class="k">插件 ID</div><div class="v" id="mId">-</div>
+          <div class="k">名称 / 版本</div><div class="v" id="mNameVer">-</div>
+          <div class="k">类型 / 协议</div><div class="v" id="mTypeProto">-</div>
+          <div class="k">模式 / 作者</div><div class="v" id="mModeAuthor">-</div>
+          <div class="k">图标 SHA-256</div><div class="v" id="mIconSha">-</div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>
+          <span>运行与模型状态（4 字符串契约）</span>
+          <span id="runBadge" class="badge">已停止</span>
+        </h2>
+        <div id="tokenWarn" class="warn-box" style="display:none">
+          Token 已更新：当前进程仍使用旧 Token，点击「重启」后将先按旧快照注销再以新 Token 注册。
+        </div>
+        <div class="kv">
+          <div class="k">进程 PID</div><div class="v" id="stPid">-</div>
+          <div class="k">本机 / 上报</div><div class="v" id="stUrls">-</div>
+          <div class="k">status</div><div class="v" id="stModel">-</div>
+          <div class="k">model_version</div><div class="v" id="stModelVer">-</div>
+          <div class="k">error_code</div><div class="v" id="stErrCode">-</div>
+          <div class="k">error</div><div class="v" id="stErr">-</div>
+          <div class="k">已加载 / 摘要</div><div class="v" id="stLoaded">-</div>
+          <div class="k">设备 / 内存</div><div class="v" id="stMem">-</div>
+        </div>
+        <div class="row">
+          <button onclick="loadModel()">手动加载 / 恢复模型</button>
+          <input type="text" id="testText" value="红色连衣裙" style="max-width:170px" placeholder="测试文本" />
+          <button onclick="testVector()">测试转向量</button>
+        </div>
+      </section>
+
+      <section class="card full">
+        <h2>
+          <span>Bearer 鉴权令牌与部署参数（不含插件身份覆盖）</span>
+          <div class="row">
+            <span id="tokenStateBadge" class="badge">令牌脱敏展示</span>
+            <button class="danger" onclick="regenToken()">轮换 Token</button>
+            <button class="primary" onclick="saveConfig()">保存部署配置</button>
+          </div>
+        </h2>
+        <p class="hint">
+          <code>/api/state</code> 不暴露完整 Bearer Token，仅返回脱敏摘要；轮换后仅一次性展示新令牌供复制。配置文件：<code id="cfgPath">-</code>
+        </p>
+        <div class="row">
+          <input type="text" id="cfgToken" readonly placeholder="已配置（脱敏摘要）" />
+        </div>
+        <div id="tokenOnceBox" class="warn-box" style="display:none">
+          <div><strong>新生成 Bearer Token（仅本次展示一次）：</strong></div>
+          <div class="row" style="margin-top:6px">
+            <input type="text" id="tokenOnceInput" readonly style="flex:1" />
+            <button onclick="copyOnceToken()">复制新 Token</button>
+            <button onclick="dismissOnceToken()">关闭</button>
+          </div>
+        </div>
+        <div class="form-grid">
+          <label>Python 可执行文件
+            <input type="text" id="cfgPython" placeholder="python" />
+          </label>
+          <label>启动入口
+            <select id="cfgEntry">
+              <option value="bootstrap.py">bootstrap.py（校验/引导 venv）</option>
+              <option value="ai.py">ai.py（直接使用指定 Python）</option>
+            </select>
+          </label>
+          <label>监听主机（跨机部署请填 0.0.0.0）
+            <input type="text" id="cfgHost" placeholder="127.0.0.1" />
+          </label>
+          <label>监听端口（0 = 自动分配）
+            <input type="number" id="cfgPort" min="0" max="65535" />
+          </label>
+          <label>对外上报地址（变更时先旧 DELETE 再新 POST）
+            <input type="text" id="cfgAdv" placeholder="例如 http://192.168.1.20:18080" />
+          </label>
+          <label>Torch 设备策略
+            <select id="cfgDevice"></select>
+          </label>
+          <label>模型映射配置（models.json）
+            <input type="text" id="cfgModelsCfg" placeholder="models.json" />
+          </label>
+          <label>受控模型根目录（可选覆盖）
+            <input type="text" id="cfgModelsRoot" placeholder="留空使用 models.json 内置路径" />
+          </label>
+          <label>模型别名（须已在 models.json 配置）
+            <input type="text" id="cfgModel" placeholder="chinese-clip-vit-base-patch16" />
+          </label>
+          <label>期望 model_weight_sha256（可选 64 位十六进制）
+            <input type="text" id="cfgModelSha" placeholder="留空使用 models.json 声明摘要" />
+          </label>
+          <label>模型版本 model_version（可选）
+            <input type="text" id="cfgModelVer" placeholder="例如 1.0.0" />
+          </label>
+          <label class="chk">
+            <input type="checkbox" id="cfgAutoLoad" />
+            启动时自动加载模型（失败保持 HTTP 监听）
+          </label>
+          <label class="chk">
+            <input type="checkbox" id="cfgAutoStart" />
+            打开面板时自动启动推理服务
+          </label>
+        </div>
+      </section>
+
+      <section class="card full">
+        <h2>
+          <span>NAS External 注册状态机（desired / current / generation）</span>
+          <span class="badge ok">旧快照先 DELETE 再新 POST</span>
+        </h2>
+        <p class="hint">
+          <code>current_state</code> 仅代表面板最近成功应用的本地状态，不等同于 NAS 实时状态。旧配置迁移的 <code>registered=true</code> 默认关闭 <code>auto_restore</code>，需人工确认。
+        </p>
+        <div class="row">
+          <input type="text" id="nasName" placeholder="备注名称（可选）" style="max-width:200px" />
+          <input type="text" id="nasUrl" placeholder="NAS 地址，例如 http://127.0.0.1:8962" style="flex:1;min-width:260px" />
+          <button id="btnAddNas" class="primary" onclick="registerNAS()">添加并注册</button>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>目标</th>
+              <th>状态机 / Generation</th>
+              <th>自动恢复 / 快照</th>
+              <th>重试 / 最近同步与错误</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="nasRows"></tbody>
+        </table>
+      </section>
+
+      <section class="card full">
+        <h2>
+          <span>服务实时日志（已脱敏）</span>
+          <button onclick="act('/api/logs/clear')">清空日志</button>
+        </h2>
+        <div id="logBox" class="logs"></div>
+      </section>
+    </div>
+  </div>
+
+  <script>
+    let formInit = false;
+
+    function showToast(msg, isErr = false) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.className = 'toast show ' + (isErr ? 'err' : 'ok');
+      clearTimeout(el._t);
+      el._t = setTimeout(() => el.classList.remove('show'), 7000);
+    }
+
+    function fmtBytes(n) {
+      if (!n || n <= 0) return '-';
+      const units = ['B', 'KiB', 'MiB', 'GiB'];
+      let i = 0, v = n;
+      while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+      return v.toFixed(1) + ' ' + units[i];
+    }
+
+    async function api(path, method = 'GET', body = null) {
+      const opts = { method, headers: {} };
+      const panelTok = sessionStorage.getItem('panel_auth_token') || '';
+      if (panelTok) {
+        opts.headers['X-Panel-Token'] = panelTok;
+      }
+      if (body !== null) {
+        opts.headers['Content-Type'] = 'application/json';
+        opts.body = JSON.stringify(body);
+      }
+      const resp = await fetch(path, opts);
+      if (resp.status === 401) {
+        const entered = prompt('面板已启用访问鉴权，请输入 --panel-auth-token：');
+        if (entered) {
+          sessionStorage.setItem('panel_auth_token', entered.trim());
+          return api(path, method, body);
+        }
+      }
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || data.ok === false) {
+        if (data.state) render(data.state);
+        throw new Error(data.error || ('HTTP ' + resp.status));
+      }
+      return data;
+    }
+
+    function fillSelect(id, items, selected) {
+      const sel = document.getElementById(id);
+      sel.innerHTML = '';
+      for (const item of items) {
+        const opt = document.createElement('option');
+        opt.value = item;
+        opt.textContent = item;
+        if (item === selected) opt.selected = true;
+        sel.appendChild(opt);
+      }
+    }
+
+    function render(state) {
+      const cfg = state.config || {};
+      const svc = state.service || {};
+      const mod = svc.model || null;
+      const man = state.manifest || { valid: false, error: 'manifest missing' };
+
+      const mErrBox = document.getElementById('manifestErr');
+      const mBadge = document.getElementById('manifestBadge');
+      const btnAddNas = document.getElementById('btnAddNas');
+      if (man.valid) {
+        mErrBox.style.display = 'none';
+        mBadge.textContent = 'Manifest 有效';
+        mBadge.className = 'badge ok';
+        btnAddNas.disabled = false;
+      } else {
+        mErrBox.style.display = 'block';
+        mErrBox.textContent = 'Manifest 严格校验失败（已阻断注册）：' + (man.error || '未知错误');
+        mBadge.textContent = '校验失败 · 阻断注册';
+        mBadge.className = 'badge err';
+        btnAddNas.disabled = true;
+      }
+
+      document.getElementById('subTitle').textContent =
+        `版本 ${man.version || '未知'} · mode=${man.mode || 'invalid'} · protocol_version=${man.protocol_version || '-'}`;
+      document.getElementById('mId').textContent = man.id || '-';
+      document.getElementById('mNameVer').textContent = man.valid ? `${man.name} (v${man.version})` : '-';
+      document.getElementById('mTypeProto').textContent = man.valid ? `${man.type} / v${man.protocol_version}` : '-';
+      document.getElementById('mModeAuthor').textContent = man.valid ? `${man.mode} / ${man.author}` : '-';
+      document.getElementById('mIconSha').textContent = man.icon_sha256 ? man.icon_sha256.slice(0, 16) + '…' : '-';
+
+      document.getElementById('cfgPath').textContent = state.config_path || '-';
+      document.getElementById('cfgToken').value = cfg.has_token ? (cfg.token_masked || '****') : '未配置';
+      const tokBadge = document.getElementById('tokenStateBadge');
+      tokBadge.textContent = cfg.has_token ? '已配置（已脱敏）' : '未配置';
+      tokBadge.className = 'badge ' + (cfg.has_token ? 'ok' : 'err');
+      document.getElementById('tokenWarn').style.display = svc.token_changed ? 'block' : 'none';
+
+      const badge = document.getElementById('runBadge');
+      if (!svc.running) {
+        badge.textContent = '已停止';
+        badge.className = 'badge';
+      } else if (mod && mod.status === 'ready') {
+        badge.textContent = '运行中 · ready';
+        badge.className = 'badge ok';
+      } else if (mod && mod.status === 'failed') {
+        badge.textContent = '运行中 · failed（可恢复）';
+        badge.className = 'badge err';
+      } else {
+        badge.textContent = '运行中 · ' + (mod ? mod.status : 'starting');
+        badge.className = 'badge warn';
+      }
+
+      document.getElementById('stPid').textContent = svc.running ? svc.pid : '-';
+      document.getElementById('stUrls').textContent = `${svc.local_url || '-'} -> ${svc.advertise_url || '-'}`;
+      document.getElementById('stModel').textContent = mod ? mod.status : '-';
+      document.getElementById('stModelVer').textContent = (mod && mod.model_version) || '-';
+      document.getElementById('stErrCode').textContent = (mod && mod.error_code) || '-';
+      document.getElementById('stErr').textContent = (mod && mod.error) || svc.last_error || '-';
+      if (mod && mod.loaded_model_name) {
+        const shaTag = mod.sha256_verified ? `已校验(${mod.model_weight_sha256.slice(0,12)}…)` : '未校验摘要模式';
+        document.getElementById('stLoaded').textContent = `${mod.loaded_model_name} · ${shaTag}`;
+      } else {
+        document.getElementById('stLoaded').textContent = '-';
+      }
+      if (mod && mod.memory) {
+        const m = mod.memory;
+        const tot = m.device_total_bytes ? (' / ' + fmtBytes(m.device_total_bytes)) : '';
+        document.getElementById('stMem').textContent =
+          `${mod.device || '-'} · 权重 ${fmtBytes(m.model_bytes)} · 已分配 ${fmtBytes(m.allocated_bytes)} · RSS/预留 ${fmtBytes(m.reserved_bytes)}${tot}`;
+      } else {
+        document.getElementById('stMem').textContent = '-';
+      }
+
+      if (!formInit) {
+        fillSelect('cfgDevice', state.devices || [], cfg.torch_device);
+        document.getElementById('cfgPython').value = cfg.python_path || 'python';
+        document.getElementById('cfgEntry').value = cfg.entry_script || 'bootstrap.py';
+        document.getElementById('cfgHost').value = cfg.service_host || '127.0.0.1';
+        document.getElementById('cfgPort').value = cfg.service_port ?? 18080;
+        document.getElementById('cfgAdv').value = cfg.advertise_url || '';
+        document.getElementById('cfgModelsCfg').value = cfg.models_config || '';
+        document.getElementById('cfgModelsRoot').value = cfg.models_root || '';
+        document.getElementById('cfgModel').value = cfg.model_name || '';
+        document.getElementById('cfgModelSha').value = cfg.model_weight_sha256 || '';
+        document.getElementById('cfgModelVer').value = cfg.model_version || '';
+        document.getElementById('cfgAutoLoad').checked = !!cfg.auto_load;
+        document.getElementById('cfgAutoStart').checked = !!cfg.auto_start;
+        formInit = true;
+      }
+
+      const tbody = document.getElementById('nasRows');
+      tbody.innerHTML = '';
+      const targets = cfg.nas_targets || [];
+      if (targets.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">尚未添加 NAS 主程序</td></tr>';
+      } else {
+        targets.forEach((t, idx) => {
+          const tr = document.createElement('tr');
+          let stateCls = '';
+          if (t.current_state === 'registered') stateCls = 'ok';
+          else if (t.current_state === 'retry_wait' || t.current_state === 'registering' || t.current_state === 'unregistering') stateCls = 'warn';
+          else if (t.last_error || t.legacy_confirmation_required) stateCls = 'err';
+
+          const legacyTag = t.legacy_confirmation_required
+            ? '<div class="sub"><span class="badge warn">旧配置 registered=true 待人工确认</span></div>'
+            : '';
+
+          const autoTag = t.auto_restore
+            ? '<span class="badge ok">auto_restore=true</span>'
+            : '<span class="badge">auto_restore=false</span>';
+
+          const snapInfo = t.has_active_snapshot && t.active_snapshot
+            ? `<div class="sub">active: v${escapeHtml(t.active_snapshot.version)} @ ${escapeHtml(t.active_snapshot.service_url)}</div>`
+            : '<div class="sub">无冻结活动快照</div>';
+
+          const retryInfo = t.retry_attempt > 0
+            ? `<div class="sub">重试第 ${t.retry_attempt} 次${t.next_retry_at ? ' · 下次 ' + escapeHtml(t.next_retry_at) : ''}</div>`
+            : '';
+
+          const errInfo = t.last_error
+            ? `<div style="color:#fca5a5">${escapeHtml(t.last_error)}</div>`
+            : `<div class="sub">${escapeHtml(t.last_sync || '-')}</div>`;
+
+          const primaryRegLabel = t.legacy_confirmation_required ? '恢复注册' : '重新注册';
+          const orphanTag = t.orphan_count > 0
+            ? `<div class="sub"><span class="badge err">存在 ${t.orphan_count} 项过期残留远端快照待清理</span></div>`
+            : '';
+          const orphanBtn = t.orphan_count > 0
+            ? `<button onclick="cleanupOrphans(${idx})">清理残留快照</button>`
+            : '';
+          const forceBtn = (t.has_active_snapshot || t.registered || t.legacy_registered || t.orphan_count > 0) && t.last_error
+            ? `<button class="danger" onclick="deleteNAS(${idx}, true)">强制清理</button>`
+            : '';
+
+          tr.innerHTML = `
+            <td>
+              <div><strong>${escapeHtml(t.name || '-')}</strong></div>
+              <div><code>${escapeHtml(t.url)}</code></div>
+              ${legacyTag}
+              ${orphanTag}
+            </td>
+            <td>
+              <span class="badge ${stateCls}">${escapeHtml(t.current_state || 'unknown')}</span>
+              <div class="sub">desired=${escapeHtml(t.desired_state || '-')} · gen=${t.generation}/${t.applied_generation}</div>
+            </td>
+            <td>
+              ${autoTag}
+              ${snapInfo}
+            </td>
+            <td>
+              ${retryInfo}
+              ${errInfo}
+            </td>
+            <td class="row">
+              <button class="primary" ${man.valid ? '' : 'disabled'} onclick="reregisterNAS(${idx})">${primaryRegLabel}</button>
+              <button onclick="unregisterNAS(${idx})">注销</button>
+              ${orphanBtn}
+              <button class="danger" onclick="deleteNAS(${idx}, false)">删除记录</button>
+              ${forceBtn}
+            </td>`;
+          tbody.appendChild(tr);
+        });
+      }
+
+      const logBox = document.getElementById('logBox');
+      const atBottom = logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 24;
+      logBox.textContent = (state.logs || []).join('\n');
+      if (atBottom) logBox.scrollTop = logBox.scrollHeight;
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    async function refresh() {
+      try {
+        const st = await api('/api/state');
+        render(st);
+      } catch (e) {}
+    }
+
+    async function act(path, body = null) {
+      try {
+        const res = await api(path, 'POST', body);
+        if (res.state) render(res.state);
+        if (res.message) showToast(res.message);
+      } catch (e) { showToast(e.message, true); }
+    }
+
+    async function saveConfig() {
+      const payload = {
+        python_path: document.getElementById('cfgPython').value,
+        entry_script: document.getElementById('cfgEntry').value,
+        service_host: document.getElementById('cfgHost').value,
+        service_port: parseInt(document.getElementById('cfgPort').value || '0', 10),
+        advertise_url: document.getElementById('cfgAdv').value,
+        models_config: document.getElementById('cfgModelsCfg').value,
+        models_root: document.getElementById('cfgModelsRoot').value,
+        model_name: document.getElementById('cfgModel').value,
+        model_weight_sha256: document.getElementById('cfgModelSha').value,
+        model_version: document.getElementById('cfgModelVer').value,
+        auto_load: document.getElementById('cfgAutoLoad').checked,
+        auto_start: document.getElementById('cfgAutoStart').checked,
+        torch_device: document.getElementById('cfgDevice').value,
+      };
+      await act('/api/config', payload);
+      formInit = false;
+      await refresh();
+    }
+
+    function copyOnceToken() {
+      const val = document.getElementById('tokenOnceInput').value;
+      if (!val) return;
+      navigator.clipboard?.writeText(val).then(() => showToast('新 Token 已复制'));
+    }
+
+    function dismissOnceToken() {
+      document.getElementById('tokenOnceInput').value = '';
+      document.getElementById('tokenOnceBox').style.display = 'none';
+    }
+
+    async function regenToken() {
+      if (!confirm('确认轮换 Bearer Token？重启服务后面板将自动先按旧快照注销再注册新快照。')) return;
+      try {
+        const res = await api('/api/token/regenerate', 'POST');
+        if (res.state) render(res.state);
+        if (res.token_once) {
+          document.getElementById('tokenOnceInput').value = res.token_once;
+          document.getElementById('tokenOnceBox').style.display = 'block';
+        }
+        if (res.message) showToast(res.message);
+      } catch (e) { showToast(e.message, true); }
+    }
+
+    async function loadModel() {
+      await act('/api/service/load', {
+        model_name: document.getElementById('cfgModel').value,
+        sha256: document.getElementById('cfgModelSha').value,
+        model_version: document.getElementById('cfgModelVer').value,
+      });
+    }
+
+    async function testVector() {
+      await act('/api/service/test', { text: document.getElementById('testText').value });
+    }
+
+    async function registerNAS() {
+      const name = document.getElementById('nasName').value;
+      const url = document.getElementById('nasUrl').value;
+      await act('/api/nas/register', { name, url });
+      document.getElementById('nasName').value = '';
+      document.getElementById('nasUrl').value = '';
+    }
+
+    async function reregisterNAS(i) { await act(`/api/nas/${i}/register`); }
+    async function unregisterNAS(i) { await act(`/api/nas/${i}/unregister`); }
+    async function cleanupOrphans(i) { await act(`/api/nas/${i}/cleanup-orphans`); }
+    async function deleteNAS(i, force) {
+      if (force && !confirm('强制清理仅删除本地记录，不会清除远端 NAS 可能残留的注册，确认继续？')) return;
+      try {
+        const qs = force ? '?force=true' : '';
+        const res = await api(`/api/nas/${i}${qs}`, 'DELETE');
+        if (res.state) render(res.state);
+        if (res.message) showToast(res.message);
+      } catch (e) { showToast(e.message, true); }
+    }
+
+    refresh();
+    setInterval(refresh, 2000);
+  </script>
+</body>
+</html>

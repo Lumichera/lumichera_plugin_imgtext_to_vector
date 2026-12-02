@@ -1,0 +1,16 @@
+# 锁定的非 Torch 核心依赖版本（基线环境：Python 3.13.14 / Windows & Linux）
+# 请使用 setup_env.py（自动按 --device cpu|cu124|cu128|cu129 安装对应 torch==2.8.0）
+# 或手动先装指定设备的 torch==2.8.0，再执行：
+#   pip install -r requirements.lock.txt
+#
+# 参考 PyTorch 索引：
+#   CPU:      pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+#   CUDA 12.8: pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu128
+#   CUDA 12.9: pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu129
+
+transformers==5.12.1
+fastapi==0.138.2
+uvicorn==0.49.0
+pydantic==2.12.5
+pillow==12.1.1
+pillow-avif-plugin==1.5.5

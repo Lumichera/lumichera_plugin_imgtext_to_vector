@@ -1,0 +1,42 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "启动本地可视化管理面板（Go · 新版 External 对接）",
+            "type": "go",
+            "request": "launch",
+            "mode": "debug",
+            "program": "${workspaceFolder}",
+            "cwd": "${workspaceFolder}",
+            "args": [
+                "--listen",
+                "127.0.0.1:18090"
+            ],
+            "console": "integratedTerminal"
+        },
+        {
+            "name": "直接启动图文转向量扩展（Python · Managed 托管入口）",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/lumichera_plugin_imgtext_to_vector/bootstrap.py",
+            "cwd": "${workspaceFolder}/lumichera_plugin_imgtext_to_vector",
+            "args": [
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8080",
+                "--token",
+                "dev-token",
+                "--auto-load",
+                "--model-name",
+                "OFA-Sys/chinese-clip-vit-base-patch16"
+            ],
+            "env": {
+                "PYTHONUTF8": "1",
+                "PYTHONIOENCODING": "utf-8",
+                "PYTHONUNBUFFERED": "1"
+            },
+            "console": "integratedTerminal"
+        }
+    ]
+}

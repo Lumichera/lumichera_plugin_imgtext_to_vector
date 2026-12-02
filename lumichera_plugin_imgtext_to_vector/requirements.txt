@@ -1,0 +1,18 @@
+# 图文转向量扩展依赖清单
+# 支持环境：Python 3.10 - 3.13（Windows / Linux）
+#
+# GPU (CUDA) 安装示例（请按本机驱动选择对应 cu124 / cu128 / cu129）：
+#   pip install torch>=2.2.0,<3.0.0 --index-url https://download.pytorch.org/whl/cu128
+#   pip install -r requirements.txt
+#
+# CPU 安装示例：
+#   pip install torch>=2.2.0,<3.0.0 --index-url https://download.pytorch.org/whl/cpu
+#   pip install -r requirements.txt
+
+torch>=2.2.0,<3.0.0
+transformers>=4.40.0,<6.0.0
+fastapi>=0.115.0,<1.0.0
+uvicorn>=0.30.0,<1.0.0
+pydantic>=2.0.0,<3.0.0
+Pillow>=10.0.0,<13.0.0
+pillow-avif-plugin>=1.4.0,<2.0.0

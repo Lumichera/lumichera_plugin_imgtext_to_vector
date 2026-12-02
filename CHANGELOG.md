@@ -1,0 +1,33 @@
+# Changelog
+
+## Unreleased (Candidate - External Architecture Migration)
+
+> **Release Gate Notice**: Git metadata, release Tag, Registry confirmation, confirmed `LICENSE`, real local weight verification, and target Lumichera host acceptance are still pending. Only candidate artifacts (`candidate-...zip`) may be generated until all gates are satisfied.
+
+### Changed / Added
+
+- **Manifest & Identity Single Source of Truth**:
+  - Switched `lumichera_plugin_imgtext_to_vector/manifest.json` from `managed` to `external` and removed the `runtime` block.
+  - Added strict fail-closed Go manifest validation in `panel/manifest.go` (schema, identity, SemVer without `v`/`+build`, PNG icon containment, forbidden `runtime`, legacy config identity conflict detection).
+  - Removed plugin identity override fields from panel config and UI.
+- **Python External Service Contract (`lumichera_plugin_imgtext_to_vector/ai.py`)**:
+  - Enforced mandatory Bearer authentication on all HTTP endpoints (empty `--token` fails startup except `--check-env`; middleware fails closed with `401`).
+  - Standardized `GET /model/status` to always return 4 string fields (`status`, `error`, `error_code`, `model_version`) with sanitized error summaries.
+  - Kept HTTP process alive on model auto-load failure (`failed`) and enabled recovery via `POST /model/load`.
+  - Extended `POST /model/load` with `sha256`, `model_version`, and 8 stable model error codes.
+  - Enforced strict input/output validation on `/text_to_vector` and `/image_to_vector` (Content-Type, blank text, non-string text, fake images, oversized payloads, 512-dim finite vectors with L2 error `<= 1e-4`).
+- **Controlled Local Model Binding (`lumichera_plugin_imgtext_to_vector/model_registry.py`)**:
+  - Added deployment-side alias-to-local-dir mapping (`models.json`), rejecting path traversal, symlink escapes, dual weight files, format conflicts, and sharded indexes.
+  - Bound `model_weight_sha256` directly to the local weight loaded with `local_files_only=True` and re-verified post-load for TOCTOU protection.
+  - Separated three SHA-256 names: `dependency_lock_sha256`, `model_weight_sha256`, `artifact_sha256`.
+- **Go Panel Registration State Machine (`panel/registration.go`, `panel/server.go`, `main.go`)**:
+  - Implemented per-target `desired/current/generation/applied_generation` coordinator with immutable `active_snapshot`/`pending_snapshot` and persisted `orphan_snapshots`.
+  - Enforced `old DELETE -> new POST` on Token/URL/Manifest changes, preserving `active_snapshot` on failed unregister; deferred Token/URL registration when service is stopped via `MarkPendingConfigChange()` until `OnServiceStarted()`.
+  - Unified cancellable worker context and added compensating `DELETE` for stale-generation `POST` across success, cancel, timeout, connection drop, and unknown remote outcomes, persisting failed compensations as `orphan_snapshots` with `POST /api/nas/{i}/cleanup-orphans`.
+  - Implemented classified bounded cancellable retries (no auto-retry on 400/401/403/mode conflict/500 health failure).
+  - Migrated legacy `registered=true` entries with `auto_restore=false` and `legacy_confirmation_required=true`.
+  - Added unified-timeout shutdown unregistration that waits for active workers/compensations before re-reading active/orphan snapshots and finalizing cleanup.
+  - Masked Bearer Token in `/api/state` (`has_token`/`token_masked`), added one-time `token_once` on rotation, enforced `--panel-auth-token` for non-loopback listening, and removed hardcoded `/icon.png` fallback.
+- **Candidate Packaging & Documentation**:
+  - Added `scripts/build_candidate.py` dynamic manifest-icon whitelist candidate ZIP builder, strict official V1 `candidate-release-assets.json` (`artifacts/file/os/arch`), independent `candidate-metadata.json`, 32 UTF-8 byte `name` & 1024px PNG checks, and secret/structure scanner.
+  - Added `lumichera_plugin_imgtext_to_vector/README.md`, `lumichera_plugin_imgtext_to_vector/DEPLOYMENT.md`, `docs/migration-managed-to-external.md`, `docs/external-architecture-implementation.md`, `models.example.json`, `panel-config.example.json`, and `LICENSE-STATUS.md`.

@@ -1,0 +1,12 @@
+{
+  "models_root": "./models",
+  "models": [
+    {
+      "name": "chinese-clip-vit-base-patch16",
+      "local_dir": "chinese-clip-vit-base-patch16",
+      "weight_file": "model.safetensors",
+      "model_weight_sha256": "",
+      "model_version": "1.0.0"
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+.venv/
+*.zip
+*.log
+*.exe
+panel-config.json
+models.json
+dist/
