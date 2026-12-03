@@ -1,6 +1,6 @@
 # 图文转向量外部推理服务 API（External 协议 v1）
 
-本文档定义 `lumichera_plugin_imgtext_to_vector`（`type=LumicheraPluginImgTextToVector`、`mode=external`、`protocol_version=1`）独立 Python 推理服务的 HTTP 契约。
+本文档定义 `lumichera_plugin_imgtext_to_vector`（`type=ImageTextToVector`、`mode=external`、`protocol_version=1`）独立 Python 推理服务的 HTTP 契约。
 
 ---
 

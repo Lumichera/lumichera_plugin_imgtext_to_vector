@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "lumichera_plugin_imgtext_to_vector",
   "kind": "expand",
-  "type": "LumicheraPluginImgTextToVector",
+  "type": "ImageTextToVector",
   "name": "图文转向量",
   "version": "1.0.0",
   "author": "Lumichera",

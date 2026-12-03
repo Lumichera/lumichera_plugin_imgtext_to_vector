@@ -23,7 +23,7 @@ func main() {
 	listenAddr := flag.String("listen", "127.0.0.1:18090", "本地管理面板监听地址（默认仅监听回环 127.0.0.1:18090）")
 	panelAuthToken := flag.String("panel-auth-token", "", "管理面板访问鉴权令牌（非回环地址监听时必填，也可通过 LUMICHERA_PANEL_AUTH_TOKEN 设置）")
 	configPath := flag.String("config", "panel-config.json", "面板配置文件路径")
-	pkgDir := flag.String("pkg-dir", "lumichera_plugin_imgtext_to_vector", "扩展包目录路径")
+	pkgDir := flag.String("pkg-dir", "src", "扩展包目录路径")
 	noBrowser := flag.Bool("no-browser", false, "启动时不自动打开浏览器")
 	flag.Parse()
 

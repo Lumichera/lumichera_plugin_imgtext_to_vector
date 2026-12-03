@@ -1,6 +1,6 @@
 # 图文转向量 External 服务独立部署指南
 
-本指南说明如何独立部署、校验并注册 `lumichera_plugin_imgtext_to_vector`（`type=LumicheraPluginImgTextToVector`、`mode=external`、`protocol_version=1`）外部推理服务。
+本指南说明如何独立部署、校验并注册 `lumichera_plugin_imgtext_to_vector`（`type=ImageTextToVector`、`mode=external`、`protocol_version=1`）外部推理服务。
 
 ---
 
@@ -86,10 +86,10 @@ python bootstrap.py \
 ## 5. 使用 Go 管理面板管理注册生命周期
 
 ```bash
-go run . --listen 127.0.0.1:18090 --config panel-config.json --pkg-dir lumichera_plugin_imgtext_to_vector
+go run . --listen 127.0.0.1:18090 --config panel-config.json --pkg-dir src
 ```
 
-- 面板严格以 `lumichera_plugin_imgtext_to_vector/manifest.json` 作为插件身份唯一数据源；若 Manifest 无效或与旧配置身份字段冲突，面板显示错误并阻断注册。
+- 面板严格以 `src/manifest.json` 作为插件身份唯一数据源；若 Manifest 无效或与旧配置身份字段冲突，面板显示错误并阻断注册。
 - 旧配置迁移的 `registered=true` 默认 `auto_restore=false` 且要求人工确认（界面提供“恢复注册”“注销”“删除记录”）。
 - Token、对外上报地址或 Manifest 变更时，严格执行“先用冻结旧快照 `DELETE` 注销 -> 成功后用新快照 `POST` 注册”。
 - 停止服务或退出面板前，统一取消重试并在共享总超时内按旧快照注销所有已注册 NAS 目标。

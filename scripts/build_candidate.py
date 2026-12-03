@@ -24,11 +24,11 @@ import zipfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-PKG_DIR = REPO_ROOT / "lumichera_plugin_imgtext_to_vector"
+PKG_DIR = REPO_ROOT / "src"
 DEFAULT_OUT_DIR = REPO_ROOT / "dist"
 
 EXPECTED_ID = "lumichera_plugin_imgtext_to_vector"
-EXPECTED_TYPE = "LumicheraPluginImgTextToVector"
+EXPECTED_TYPE = "ImageTextToVector"
 EXPECTED_KIND = "expand"
 EXPECTED_MODE = "external"
 EXPECTED_PROTOCOL = "1"

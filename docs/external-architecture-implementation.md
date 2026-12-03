@@ -1,11 +1,11 @@
 # 图文转向量插件 External 化实施文档
 
-本文档记录 `lumichera_plugin_imgtext_to_vector`（`id = "lumichera_plugin_imgtext_to_vector"`、`type = "LumicheraPluginImgTextToVector"`、`protocol_version = "1"`）从“managed 安装包 + 面板反向注册”混合实现全面整改为规范 **`external` 架构**的完整实施流程、架构设计、关键改动、复审整改闭环、自动化验证结果与剩余发布门禁。
+本文档记录 `lumichera_plugin_imgtext_to_vector`（`id = "lumichera_plugin_imgtext_to_vector"`、`type = "ImageTextToVector"`、`protocol_version = "1"`）从“managed 安装包 + 面板反向注册”混合实现全面整改为规范 **`external` 架构**的完整实施流程、架构设计、关键改动、复审整改闭环、自动化验证结果与剩余发布门禁。
 
 - **对应实施方案**：`plan.md`（图文转向量插件 external 化完整实施方案）
 - **迁移与回滚操作手册**：[docs/migration-managed-to-external.md](./migration-managed-to-external.md)
-- **外部 API 契约**：[lumichera_plugin_imgtext_to_vector/API.md](../lumichera_plugin_imgtext_to_vector/API.md)
-- **独立部署指南**：[lumichera_plugin_imgtext_to_vector/DEPLOYMENT.md](../lumichera_plugin_imgtext_to_vector/DEPLOYMENT.md)
+- **外部 API 契约**：[src/API.md](../src/API.md)
+- **独立部署指南**：[src/DEPLOYMENT.md](../src/DEPLOYMENT.md)
 - **当前制品阶段**：**候选制品（Candidate）**
   - **本地官方 CLI 静态验包**：**通过**（`inspect` 与本地 `verify-release` 返回 `ok: true`、0 错误、0 警告，仅验证候选 ZIP 白名单、Manifest、PNG 及 V1 `artifacts/file/os/arch` 静态合规）。
   - **GitHub Release / Registry 身份验包**：**待执行**（尚未取得 GitHub Asset ID、线上 Release 附件身份清单、Registry 审批、License 确认、离线真实权重与目标 Lumichera 宿主全链路验收，不产生正式发布结论）。
@@ -16,9 +16,9 @@
 
 ### 1.1 核心目标
 
-1. **固定身份沿用**：保持 `id = "lumichera_plugin_imgtext_to_vector"`、`kind = "expand"`、`type = "LumicheraPluginImgTextToVector"`、`protocol_version = "1"`，运行模式规范切换为 `mode = "external"`。
+1. **规范身份对齐**：保持 `id = "lumichera_plugin_imgtext_to_vector"`、`kind = "expand"`、`protocol_version = "1"`，能力类型规范为 `type = "ImageTextToVector"`，运行模式规范切换为 `mode = "external"`（若线上旧登记仍使用历史类型，须先与宿主和 Registry 确认切换方案）。
 2. **登记包与运行服务彻底解耦**：Lumichera 安装包收敛为最小白名单 `external` 登记 ZIP；Python 推理服务由部署方独立安装、启动和维护；Go 管理面板仅管理独立服务与 external 注册生命周期。
-3. **Manifest 单一数据源（Fail-Closed）**：`lumichera_plugin_imgtext_to_vector/manifest.json` 是注册身份、类型、版本、协议、名称（`<= 32` UTF-8 字节）、作者、描述、主页和图标（PNG `<= 1024×1024`）的唯一数据源；面板配置不可覆盖插件身份，`/icon.png` 亦不回退硬编码路径，校验失败或旧配置冲突时严格阻断注册。
+3. **Manifest 单一数据源（Fail-Closed）**：`src/manifest.json` 是注册身份、类型、版本、协议、名称（`<= 32` UTF-8 字节）、作者、描述、主页和图标（PNG `<= 1024×1024`）的唯一数据源；面板配置不可覆盖插件身份，`/icon.png` 亦不回退硬编码路径，校验失败或旧配置冲突时严格阻断注册。
 4. **可恢复的 External 服务契约**：强制全接口 Bearer 鉴权（空 Token 拒绝启动，仅 `--check-env` 例外）；`/model/status` 恒定返回四个字符串字段；模型加载失败时 HTTP 进程保持监听并返回 `failed`，修复后可通过 `POST /model/load` 恢复至 `ready`。
 5. **受控本地模型绑定与三类摘要隔离**：模型别名仅映射到受控本地目录与唯一权重文件，强制离线加载（`local_files_only=True`）；提供 `model_weight_sha256`（请求或部署配置任一侧声明）时强制绑定并在加载前后复核控制 TOCTOU，未提供时以显式未校验模式加载并标记 `sha256_verified=false`；严格隔离 `dependency_lock_sha256`、`model_weight_sha256`、`artifact_sha256`。
 6. **状态机驱动的注册协调与旧配置安全迁移**：每个 NAS 目标维护独立 `desired/current/generation/applied_generation` 与冻结快照；Token/URL/Manifest 变更严格执行 `旧 DELETE -> 新 POST`；过期 generation 的远端 POST 成功或中途被取代时自动执行补偿 `DELETE` 并在失败时持久化 `orphan_snapshots`；旧配置中的 `registered=true` 迁移后默认 `auto_restore=false` 并要求人工确认。
@@ -47,7 +47,7 @@ flowchart TB
         SM["manager.go\n子进程启停 & 4 字符串状态同步"]
     end
 
-    subgraph PySvc["独立 Python External 服务 (lumichera_plugin_imgtext_to_vector/)"]
+    subgraph PySvc["独立 Python External 服务 (src/)"]
         BT["bootstrap.py / setup_env.py\ndependency_lock_sha256 环境校验"]
         AI["ai.py\n强制 Bearer 鉴权 · 4 字符串状态 · 失败保活"]
         MR["model_registry.py\n别名映射 · 唯一权重布局 · model_weight_sha256 加载前后复核"]
@@ -88,10 +88,10 @@ flowchart TB
 
 ### 阶段 1：Manifest 与身份单一数据源（已完成并验证）
 
-1. **切换 Manifest 为 External 规范**（[lumichera_plugin_imgtext_to_vector/manifest.json](../lumichera_plugin_imgtext_to_vector/manifest.json)）：
+1. **切换 Manifest 为 External 规范**（[src/manifest.json](../src/manifest.json)）：
    - 将 `mode` 由 `"managed"` 切换为 `"external"`；
    - 完整删除 `runtime` 块（确保不包含 `runtime.env_type` 或任何托管启动命令）；
-   - 保留 `schema_version=1`、`id="lumichera_plugin_imgtext_to_vector"`、`kind="expand"`、`type="LumicheraPluginImgTextToVector"`、`protocol_version="1"`、`health.path="/model/status"` 及标准元数据。
+   - 规范保留 `schema_version=1`、`id="lumichera_plugin_imgtext_to_vector"`、`kind="expand"`、`type="ImageTextToVector"`、`protocol_version="1"`、`health.path="/model/status"` 及标准元数据。
 2. **实现 Go 严格解析与 Fail-Closed 校验层**（[panel/manifest.go](../panel/manifest.go)）：
    - 校验 `schema_version`、`kind`、`type`、`id`（含 `ValidateAppID`）、`mode="external"`、`protocol_version="1"`；
    - `name` 严格按 **UTF-8 字节数 `1..32`** 校验（`len(m.Name) <= 32` 且 `utf8.ValidString`），与 Python 打包器及 Manifest 测试保持一致；
@@ -103,13 +103,13 @@ flowchart TB
 3. **移除面板配置与客户端回退默认值**：
    - [panel/config.go](../panel/config.go) 移除 `PluginID/PluginName/Description/Author/Homepage` 配置项，仅在加载旧文件时提取用于冲突检测；
    - [panel/nas.go](../panel/nas.go) 移除缺失 `version`/`type`/`protocol_version` 时的默认值回退，同时按 UTF-8 字节数校验 `req.Name <= 32`。
-4. **单元测试**：[panel/manifest_test.go](../panel/manifest_test.go) 与 [lumichera_plugin_imgtext_to_vector/test_manifest.py](../lumichera_plugin_imgtext_to_vector/test_manifest.py) 覆盖非法字段、33 字节中文名拒绝、32 字节名通过及 `1025×16` / `1025×256` 超尺寸 PNG 拒绝。
+4. **单元测试**：[panel/manifest_test.go](../panel/manifest_test.go) 与 [src/test_manifest.py](../src/test_manifest.py) 覆盖非法字段、33 字节中文名拒绝、32 字节名通过及 `1025×16` / `1025×256` 超尺寸 PNG 拒绝。
 
 ---
 
 ### 阶段 2：Python External 服务协议改造（已完成并验证）
 
-改造 [lumichera_plugin_imgtext_to_vector/ai.py](../lumichera_plugin_imgtext_to_vector/ai.py) 并同步 [panel/manager.go](../panel/manager.go)：
+改造 [src/ai.py](../src/ai.py) 并同步 [panel/manager.go](../panel/manager.go)：
 
 1. **全接口强制 Bearer 鉴权**：
    - 启动 HTTP 服务时 `--token` 为必填项，空 Token 直接退出（仅 `--check-env` 例外）；
@@ -133,7 +133,7 @@ flowchart TB
 
 ### 阶段 3：受控本地模型绑定与三类摘要隔离（已完成并验证）
 
-1. **新增 [lumichera_plugin_imgtext_to_vector/model_registry.py](../lumichera_plugin_imgtext_to_vector/model_registry.py)**：
+1. **新增 [src/model_registry.py](../src/model_registry.py)**：
    - 从部署侧 `models.json` 加载逻辑别名到受控目录的映射（`name`、`local_dir`、`weight_file`、`model_weight_sha256`、`model_version`）；
    - 路径安全边界：拒绝空路径、绝对路径、盘符前缀、`..` 穿越以及 `os.path.realpath` 逃逸 `models_root`/`local_dir` 的符号链接；
    - 唯一权重布局检查：扫描目录下全部权重扩展名及分片索引（`*.index.json`、`*-00001-of-*`），拒绝双权重文件、格式冲突和分片布局；
@@ -144,7 +144,7 @@ flowchart TB
      - 当请求与 `models.json` 均未提供 `model_weight_sha256` 时，允许以显式未校验模式加载：输出警告日志、将 `/model/status` 中的 `sha256_verified` 置为 `false`、`model_weight_sha256` 置为 `""`，绝不伪造摘要（仍执行唯一布局与加载期 TOCTOU 防篡改复核）；
    - 完整实现全部 8 个稳定错误码：`model_not_configured`、`model_dir_invalid`、`model_weight_missing`、`model_sha256_invalid`、`model_sha256_mismatch`、`model_sha256_unverifiable`、`model_load_failed`、`model_device_unavailable`。
 2. **三类 SHA-256 严格区分**：
-   - 更新 [lumichera_plugin_imgtext_to_vector/setup_env.py](../lumichera_plugin_imgtext_to_vector/setup_env.py) 与 [lumichera_plugin_imgtext_to_vector/test_bootstrap.py](../lumichera_plugin_imgtext_to_vector/test_bootstrap.py)，将 venv 环境指纹摘要字段规范命名为 `dependency_lock_sha256`；
+   - 更新 [src/setup_env.py](../src/setup_env.py) 与 [src/test_bootstrap.py](../src/test_bootstrap.py)，将 venv 环境指纹摘要字段规范命名为 `dependency_lock_sha256`；
    - 模型权重摘要统一命名为 `model_weight_sha256`；
    - 登记包附件摘要统一命名为 `artifact_sha256`。
 
@@ -199,7 +199,7 @@ flowchart TB
    - 将候选标记、版本、`artifact_sha256`、`size` 与 `pending_release_gates` 拆分写入独立文件 `dist/candidate-metadata.json`，避免非规范字段影响官方 `verify-release` 严格解码；
    - 内置静态检查与敏感信息扫描：校验 ZIP 根目录 `manifest.json`、`name` UTF-8 字节数 `<= 32`、PNG IHDR 尺寸 `<= 1024×1024`、禁止一切源码/模型/venv/wheel/日志/本地配置文件、校验文件数与解压大小、扫描本地 `panel-config.json` 真实 Token/NAS 地址与 64 位十六进制敏感字面量。
 2. **文档同步**：
-   - 更新 [lumichera_plugin_imgtext_to_vector/README.md](../lumichera_plugin_imgtext_to_vector/README.md)、[lumichera_plugin_imgtext_to_vector/DEPLOYMENT.md](../lumichera_plugin_imgtext_to_vector/DEPLOYMENT.md)、[lumichera_plugin_imgtext_to_vector/API.md](../lumichera_plugin_imgtext_to_vector/API.md) 与 [CHANGELOG.md](../CHANGELOG.md)。
+   - 更新 [src/README.md](../src/README.md)、[src/DEPLOYMENT.md](../src/DEPLOYMENT.md)、[src/API.md](../src/API.md) 与 [CHANGELOG.md](../CHANGELOG.md)。
 
 ---
 
@@ -211,7 +211,7 @@ flowchart TB
 go build ./...
 go vet ./...
 go test -v -timeout 20s ./...
-python -m unittest discover -s .\lumichera_plugin_imgtext_to_vector -p "test_*.py" -v
+python -m unittest discover -s .\src -p "test_*.py" -v
 python .\scripts\build_candidate.py
 ```
 
@@ -223,7 +223,7 @@ python .\scripts\build_candidate.py
 4. **过期 generation 的远端 POST 残留风险（P0）**：已统一首次 POST 与重试的可取消 worker context，在 POST 成功或中途被取代且 generation 过期时自动用冻结旧快照补偿 `DELETE`，补偿失败则持久化 `orphan_snapshots` 并禁止声明注销完成。
 5. **`/api/state` 令牌暴露与非回环鉴权（中优先级）**：`/api/state` 改为仅返回 `has_token`/`token_masked`，轮换仅一次性返回 `token_once`，非回环监听强制 `--panel-auth-token`。
 6. **`name` UTF-8 字节数与 PNG `1024×1024` 上限及 `/icon.png` 硬编码回退（中优先级）**：Go、Python 打包器与测试统一按 `<= 32` UTF-8 字节与 PNG `<= 1024×1024` 校验；`/icon.png` 在 Manifest 失败时直接返回 `404`。
-7. **模型摘要文档表述一致性（中优先级）**：[lumichera_plugin_imgtext_to_vector/DEPLOYMENT.md](../lumichera_plugin_imgtext_to_vector/DEPLOYMENT.md) 与本文档已与实际实现完全对齐。
+7. **模型摘要文档表述一致性（中优先级）**：[src/DEPLOYMENT.md](../src/DEPLOYMENT.md) 与本文档已与实际实现完全对齐。
 
 #### 最新实测结果摘要
 
@@ -237,8 +237,8 @@ python .\scripts\build_candidate.py
 | GitHub Release / Registry 身份验包 | GitHub Asset ID、线上 Release 附件身份校验、Registry 工作流审批、目标宿主与真实模型联调 | **待执行（阻断正式发布）** |
 
 最新候选制品记录：
-- 候选包：`dist/candidate-lumichera_plugin_imgtext_to_vector-1.0.0-any-any.zip`（`111,810` 字节，解压 `114,235` 字节，PNG `256×256`）
-- `artifact_sha256`：`e22c8a8ccb3c57dc23325fd8f814790870efe04ca4babc45cbfb55f8b81479f9`
+- 候选包：`dist/candidate-lumichera_plugin_imgtext_to_vector-1.0.0-any-any.zip`（`111,834` 字节，解压 `114,343` 字节，PNG `256×256`）
+- `artifact_sha256`：`281f7d4db8b95916a2d8e2811049240024a5ebda3001b8325fca606d0804918b`
 - V1 资产清单：`dist/candidate-release-assets.json`（严格 V1 `schema_version=1` + `artifacts[{file, os, arch}]`）
 - 候选元数据：`dist/candidate-metadata.json`（`candidate: true`）
 
@@ -254,7 +254,7 @@ python .\scripts\build_candidate.py
      ```bash
      verify-release \
        --plugin-id lumichera_plugin_imgtext_to_vector \
-       --expected-type LumicheraPluginImgTextToVector \
+       --expected-type ImageTextToVector \
        --expected-mode external \
        --expected-version <version> \
        --tag <tag>
@@ -276,15 +276,15 @@ python .\scripts\build_candidate.py
 
 | 路径 | 职责 |
 | --- | --- |
-| `lumichera_plugin_imgtext_to_vector/manifest.json` | External 模式插件清单（身份、类型、版本、协议、图标唯一数据源，无 `runtime`） |
-| `lumichera_plugin_imgtext_to_vector/icon.png` | 合规 PNG 图标（`256×256`） |
-| `lumichera_plugin_imgtext_to_vector/README.md` | External 最小登记包说明与候选兼容声明 |
-| `lumichera_plugin_imgtext_to_vector/DEPLOYMENT.md` | 独立 Python 服务部署、受控模型目录、摘要策略、三类 SHA-256 与面板使用指南 |
-| `lumichera_plugin_imgtext_to_vector/API.md` | External 协议 v1 HTTP 接口与稳定错误码规范 |
-| `lumichera_plugin_imgtext_to_vector/model_registry.py` | 模型别名注册表、路径与唯一权重布局校验、加载前后 SHA-256 TOCTOU 复核 |
-| `lumichera_plugin_imgtext_to_vector/ai.py` | 独立 Python 推理服务（强制鉴权、四字符串状态、失败保活恢复、离线加载、严格图文校验） |
-| `lumichera_plugin_imgtext_to_vector/bootstrap.py` / `setup_env.py` | 可复现持久化 Python venv 引导与 `dependency_lock_sha256` 环境指纹校验 |
-| `lumichera_plugin_imgtext_to_vector/test_manifest.py` / `test_ai.py` / `test_bootstrap.py` | Python 契约、模型绑定、子进程保活、V1 资产结构与边界校验自动化测试 |
+| `src/manifest.json` | External 模式插件清单（身份、类型、版本、协议、图标唯一数据源，无 `runtime`） |
+| `src/icon.png` | 合规 PNG 图标（`256×256`） |
+| `src/README.md` | External 最小登记包说明与候选兼容声明 |
+| `src/DEPLOYMENT.md` | 独立 Python 服务部署、受控模型目录、摘要策略、三类 SHA-256 与面板使用指南 |
+| `src/API.md` | External 协议 v1 HTTP 接口与稳定错误码规范 |
+| `src/model_registry.py` | 模型别名注册表、路径与唯一权重布局校验、加载前后 SHA-256 TOCTOU 复核 |
+| `src/ai.py` | 独立 Python 推理服务（强制鉴权、四字符串状态、失败保活恢复、离线加载、严格图文校验） |
+| `src/bootstrap.py` / `setup_env.py` | 可复现持久化 Python venv 引导与 `dependency_lock_sha256` 环境指纹校验 |
+| `src/test_manifest.py` / `test_ai.py` / `test_bootstrap.py` | Python 契约、模型绑定、子进程保活、V1 资产结构与边界校验自动化测试 |
 | `panel/manifest.go` / `panel/manifest_test.go` | Go Manifest 严格解析（32B UTF-8 名称、PNG `1024×1024` 上限）、旧配置身份冲突检测与单元测试 |
 | `panel/config.go` | 纯部署参数存储、`OrphanSnapshot` 持久化、脱敏 `ConfigView`（`has_token`/`token_masked`）与旧 `registered=true` 迁移 |
 | `panel/nas.go` | 混合加密 NAS 客户端、32B UTF-8 名称校验、禁止缺失版本回退与结构化可重试错误分类 |
@@ -345,7 +345,7 @@ python .\scripts\build_candidate.py
 1. 确认目标 Lumichera 宿主与官方 Registry 批准 `lumichera_plugin_imgtext_to_vector` 的同 ID `managed -> external` 模式切换。
 2. 确认历史 `1.0.0` 是否已在 Release/Registry 占用，并选定最终未占用 SemVer 及一致的 Git Tag。
 3. 提供受控本地真实模型目录、唯一权重文件、`model_weight_sha256` 与 `model_version` 完成离线实测。
-4. 初始化/关联正式 Git 仓库并确认开源许可/授权来源，补齐 `lumichera_plugin_imgtext_to_vector/LICENSE`。
+4. 初始化/关联正式 Git 仓库并确认开源许可/授权来源，补齐 `src/LICENSE`。
 5. 轮换本地 `panel-config.json` 中存留的旧 Token 与真实 NAS 地址。
 6. 在本地静态验包已通过的基础上，补齐 GitHub Asset 身份以及目标宿主版本/平台的真实安装、注册、轮换、迁移与回滚验收记录。
 
@@ -368,10 +368,10 @@ python .\scripts\build_candidate.py
 | P0 | 候选资产清单使用 `assets/name` 不符合官方 V1 `release-assets.json` | [scripts/build_candidate.py](../scripts/build_candidate.py) 输出严格 V1 `schema_version=1` + `artifacts[{file, os, arch}]` 至 `dist/candidate-release-assets.json`，候选元数据拆分至 `dist/candidate-metadata.json` | **已闭环**：代码与 Python 单测通过；官方本地 CLI `verify-release` 返回 `ok: true`，无错误和警告 |
 | P0 | generation 过期且 POST 结果明确成功或未知时可能残留远端注册 | [panel/registration.go](../panel/registration.go) 统一可取消 worker context，已发出 POST 过期后对成功/取消/超时/断连等所有非本地前置错误均用冻结旧快照补偿 `DELETE`；失败时持久化 `orphan_snapshots`、保持 `unknown` 状态、阻断非强制删除并提供 `/api/nas/{i}/cleanup-orphans` | **已闭环**：Mock NAS 回归测试全部通过 |
 | 中 | `/api/state` 暴露完整 Bearer Token 且非回环无鉴权 | [panel/config.go](../panel/config.go) 改为 `has_token`/`token_masked`，轮换一次性返回 `token_once`；[main.go](../main.go) 非回环监听强制 `--panel-auth-token`；[panel/server.go](../panel/server.go) 拦截 `/api/*` | **已闭环**：`TestStateMasksBearerTokenAndPanelAuthEnforced` 通过 |
-| 中 | Manifest `name` 按字符数而非 UTF-8 字节数校验 | [panel/manifest.go](../panel/manifest.go)、[panel/nas.go](../panel/nas.go)、[scripts/build_candidate.py](../scripts/build_candidate.py)、[lumichera_plugin_imgtext_to_vector/test_manifest.py](../lumichera_plugin_imgtext_to_vector/test_manifest.py) 统一按 `<= 32` UTF-8 字节校验 | **已闭环**：Go 与 Python 边界测试通过 |
+| 中 | Manifest `name` 按字符数而非 UTF-8 字节数校验 | [panel/manifest.go](../panel/manifest.go)、[panel/nas.go](../panel/nas.go)、[scripts/build_candidate.py](../scripts/build_candidate.py)、[src/test_manifest.py](../src/test_manifest.py) 统一按 `<= 32` UTF-8 字节校验 | **已闭环**：Go 与 Python 边界测试通过 |
 | 中 | PNG 图标未限制 `1024×1024` 尺寸上限 | Go（`png.DecodeConfig`）与 Python（IHDR 解析）统一校验 `1..1024` 宽高 | **已闭环**：Go 与 Python 超尺寸 PNG 测试通过 |
 | 中 | `/icon.png` 在 Manifest 失败时存在硬编码文件回退 | [panel/server.go](../panel/server.go) 移除回退，Manifest 校验失败一律返回 `404` | **已闭环**：`TestServerManifestInvalidBlocksRegistrationButExposesErrorInState` 通过 |
-| 中 | 模型摘要文档表述与实际可选未校验模式不一致 | 更新 [lumichera_plugin_imgtext_to_vector/DEPLOYMENT.md](../lumichera_plugin_imgtext_to_vector/DEPLOYMENT.md) 与本文档，明确提供摘要强制校验、均未提供时以 `sha256_verified=false` 显式未校验模式运行 | **已闭环**：文档与实现及单测一致 |
+| 中 | 模型摘要文档表述与实际可选未校验模式不一致 | 更新 [src/DEPLOYMENT.md](../src/DEPLOYMENT.md) 与本文档，明确提供摘要强制校验、均未提供时以 `sha256_verified=false` 显式未校验模式运行 | **已闭环**：文档与实现及单测一致 |
 
 ### 7.3 二次审阅新增问题闭环追踪
 

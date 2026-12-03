@@ -1,12 +1,12 @@
 # 同 ID `managed -> external` 迁移、备份与回滚操作手册
 
-> **状态声明**：本手册记录 `lumichera_plugin_imgtext_to_vector`（`type=LumicheraPluginImgTextToVector`、`protocol_version=1`）从旧 `managed` 模式切换为 `external` 模式的阻断门槛、备份步骤、正向迁移与完整回滚流程。在所有前置阻断条件满足并完成签核前，**禁止修改生产或目标宿主的运行状态**。
+> **状态声明**：本手册记录 `lumichera_plugin_imgtext_to_vector` 从旧 `managed` 模式切换为 `external` 模式的阻断门槛、备份步骤、正向迁移与完整回滚流程。旧包可能使用 `type=LumicheraPluginImgTextToVector`；新登记包使用 `type=ImageTextToVector`，`protocol_version=1`。在所有前置阻断条件满足并完成签核前，**禁止修改生产或目标宿主的运行状态**。
 
 ---
 
 ## 1. 前置阻断条件（全部满足前禁止切换）
 
-- [ ] 目标 Lumichera 宿主与官方 Registry 均已明确批准同 ID（`lumichera_plugin_imgtext_to_vector`）目标模式切换为 `external`。
+- [ ] 目标 Lumichera 宿主与官方 Registry 均已明确批准同 ID（`lumichera_plugin_imgtext_to_vector`）的类型切换为 `ImageTextToVector`、模式切换为 `external`，并确认旧类型登记的注销和回滚方案。
 - [ ] 已确认目标 Lumichera 宿主版本支持同 ID 模式切换，并确认官方卸载、安装与回滚流程。
 - [ ] 已核实当前线上 `managed` 版本、历史 Release 附件是否已发布、以及可用于回滚的旧制品和摘要。
 - [ ] 已确定且尚未占用的新 SemVer（无 `v` 前缀、无 `+build`；若 `1.0.0` 已进入 Release/Registry，禁止覆盖复用），并确认 Git Tag 与制品版本一致。
@@ -39,7 +39,7 @@
 3. **完成备份**：按第 2 节完成全部备份并核验可恢复性。
 4. **卸载旧 `managed` 包**：在目标宿主卸载或彻底停用同 ID（`lumichera_plugin_imgtext_to_vector`）的旧 `managed` 扩展包。
 5. **核对残留清理**：确认宿主内旧安装记录、托管进程及动态图标/运行态状态均已清除。
-6. **安装 `external` 登记包**：安装与本次发布版本一致的 `lumichera_plugin_imgtext_to_vector-<version>-any-any.zip`，在宿主侧核对 `id=lumichera_plugin_imgtext_to_vector`、`type=LumicheraPluginImgTextToVector`、`mode=external`、`version` 与图标。
+6. **安装 `external` 登记包**：安装与本次发布版本一致的 `lumichera_plugin_imgtext_to_vector-<version>-any-any.zip`，在宿主侧核对 `id=lumichera_plugin_imgtext_to_vector`、`type=ImageTextToVector`、`mode=external`、`version` 与图标。
 7. **独立部署并启动 Python external 服务**：
    - 使用受控本地模型目录与 `models.json`（参见 `models.example.json`）启动服务；
    - 通过 `--token` 传入已轮换的高强度 Bearer Token；

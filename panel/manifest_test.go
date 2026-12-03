@@ -40,7 +40,7 @@ const validExternalManifestJSON = `{
   "schema_version": 1,
   "id": "lumichera_plugin_imgtext_to_vector",
   "kind": "expand",
-  "type": "LumicheraPluginImgTextToVector",
+  "type": "ImageTextToVector",
   "name": "图文转向量",
   "version": "1.0.0",
   "author": "Lumichera",
@@ -58,7 +58,7 @@ const validExternalManifestJSON = `{
 }`
 
 func TestManifestLoadRepoPackage(t *testing.T) {
-	repoPkg := filepath.Join("..", "lumichera_plugin_imgtext_to_vector")
+	repoPkg := filepath.Join("..", "src")
 	m, err := LoadAndValidateManifest(repoPkg)
 	if err != nil {
 		t.Fatalf("LoadAndValidateManifest(%s) failed: %v", repoPkg, err)
@@ -99,7 +99,11 @@ func TestManifestValidationRejectsInvalidCases(t *testing.T) {
 		},
 		{
 			name:     "wrong type",
-			manifest: strings.ReplaceAll(validExternalManifestJSON, `"LumicheraPluginImgTextToVector"`, `"OtherType"`),
+			manifest: strings.ReplaceAll(validExternalManifestJSON, `"ImageTextToVector"`, `"OtherType"`),
+		},
+		{
+			name:     "legacy nonstandard type",
+			manifest: strings.ReplaceAll(validExternalManifestJSON, `"ImageTextToVector"`, `"LumicheraPluginImgTextToVector"`),
 		},
 		{
 			name:     "wrong protocol",

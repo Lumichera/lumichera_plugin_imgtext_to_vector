@@ -42,7 +42,7 @@ func testRSAKeys(t *testing.T) (privPEM, pubPEM []byte) {
 
 func TestHybridCryptoRoundTrip(t *testing.T) {
 	priv, pub := testRSAKeys(t)
-	plain := []byte(`{"id":"lumichera_plugin_imgtext_to_vector","type":"LumicheraPluginImgTextToVector","key":"tok-123"}`)
+	plain := []byte(`{"id":"lumichera_plugin_imgtext_to_vector","type":"ImageTextToVector","key":"tok-123"}`)
 	info, err := EncryptHybrid(plain, pub)
 	if err != nil {
 		t.Fatalf("EncryptHybrid: %v", err)

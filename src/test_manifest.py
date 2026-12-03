@@ -1,4 +1,4 @@
-"""校验 lumichera_plugin_imgtext_to_vector/ 外部扩展包满足 external Manifest 契约（schema_version 1）及最小白名单 ZIP 契约。"""
+"""校验 src/ 外部扩展包满足 external Manifest 契约（schema_version 1）及最小白名单 ZIP 契约。"""
 
 import hashlib
 import io
@@ -25,7 +25,7 @@ SEMVER_STRICT_RE = re.compile(
     r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?$"
 )
 EXPECTED_ID = "lumichera_plugin_imgtext_to_vector"
-EXPECTED_TYPE = "LumicheraPluginImgTextToVector"
+EXPECTED_TYPE = "ImageTextToVector"
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 MAX_NAME_UTF8_BYTES = 32
 MAX_ICON_DIMENSION = 1024

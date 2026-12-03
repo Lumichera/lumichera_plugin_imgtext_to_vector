@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	ExpandPluginType = "LumicheraPluginImgTextToVector"
+	ExpandPluginType = "ImageTextToVector"
 	DefaultPluginID  = "lumichera_plugin_imgtext_to_vector"
 
 	nasPublicKeyPath = "/config/rsa/publickey"

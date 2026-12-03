@@ -18,8 +18,8 @@
             "name": "直接启动图文转向量扩展（Python · Managed 托管入口）",
             "type": "debugpy",
             "request": "launch",
-            "program": "${workspaceFolder}/lumichera_plugin_imgtext_to_vector/bootstrap.py",
-            "cwd": "${workspaceFolder}/lumichera_plugin_imgtext_to_vector",
+            "program": "${workspaceFolder}/src/bootstrap.py",
+            "cwd": "${workspaceFolder}/src",
             "args": [
                 "--host",
                 "127.0.0.1",

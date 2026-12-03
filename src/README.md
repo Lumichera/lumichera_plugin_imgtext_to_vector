@@ -8,7 +8,7 @@
 | --- | --- |
 | `id` | `lumichera_plugin_imgtext_to_vector` |
 | `kind` | `expand` |
-| `type` | `LumicheraPluginImgTextToVector` |
+| `type` | `ImageTextToVector` |
 | `mode` | `external` |
 | `protocol_version` | `1` |
 | `health.path` | `/model/status` |

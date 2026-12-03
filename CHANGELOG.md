@@ -6,6 +6,8 @@
 
 ### Changed / Added
 
+- Corrected the external manifest, registration panel, and candidate builder to use the standard `ImageTextToVector` capability type. Existing registrations using the previous type require a host and Registry migration plan before deployment.
+
 - **Manifest & Identity Single Source of Truth**:
   - Switched `lumichera_plugin_imgtext_to_vector/manifest.json` from `managed` to `external` and removed the `runtime` block.
   - Added strict fail-closed Go manifest validation in `panel/manifest.go` (schema, identity, SemVer without `v`/`+build`, PNG icon containment, forbidden `runtime`, legacy config identity conflict detection).
