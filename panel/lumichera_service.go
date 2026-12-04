@@ -22,34 +22,34 @@ const (
 	ExpandPluginType = "ImageTextToVector"
 	DefaultPluginID  = "lumichera_plugin_imgtext_to_vector"
 
-	nasPublicKeyPath = "/config/rsa/publickey"
-	nasRegisterPath  = "/appstore/expand/register"
-	nasHTTPTimeout   = 15 * time.Second
-	maxNASErrBody    = 2048
+	lumicheraServicePublicKeyPath = "/config/rsa/publickey"
+	lumicheraServiceRegisterPath  = "/appstore/expand/register"
+	lumicheraServiceHTTPTimeout   = 15 * time.Second
+	maxLumicheraServiceErrBody    = 2048
 )
 
 var appIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
 var (
-	ErrInvalidNASURL   = errors.New("invalid NAS URL (must start with http:// or https://)")
-	ErrInvalidAppID    = errors.New("invalid app id")
-	ErrInvalidAppName  = errors.New("app name must be 1..32 UTF-8 bytes")
-	ErrServiceURLReq   = errors.New("service advertise URL is required")
-	ErrServiceKeyReq   = errors.New("service bearer token is required")
-	ErrVersionRequired = errors.New("plugin version from manifest is required")
-	ErrTypeRequired    = errors.New("plugin type from manifest is required")
-	ErrProtoRequired   = errors.New("plugin protocol_version from manifest is required")
-	ErrNASBadRequest   = errors.New("NAS rejected registration request")
-	ErrNASUnauthorized = errors.New("NAS rejected credentials or timestamp")
-	ErrNASForbidden    = errors.New("NAS denied permission")
-	ErrNASConflict     = errors.New("NAS reported registration conflict")
-	ErrNASModeConflict = errors.New("NAS reported plugin identity or mode conflict")
-	ErrNASUnreachable  = errors.New("NAS reported service unreachable on /model/status")
-	ErrNASProbeFailed  = errors.New("NAS health probe failed")
+	ErrInvalidLumicheraServiceURL   = errors.New("invalid lumichera_service URL (must start with http:// or https://)")
+	ErrInvalidAppID                 = errors.New("invalid app id")
+	ErrInvalidAppName               = errors.New("app name must be 1..32 UTF-8 bytes")
+	ErrServiceURLReq                = errors.New("service advertise URL is required")
+	ErrServiceKeyReq                = errors.New("service bearer token is required")
+	ErrVersionRequired              = errors.New("plugin version from manifest is required")
+	ErrTypeRequired                 = errors.New("plugin type from manifest is required")
+	ErrProtoRequired                = errors.New("plugin protocol_version from manifest is required")
+	ErrLumicheraServiceBadRequest   = errors.New("lumichera_service rejected registration request")
+	ErrLumicheraServiceUnauthorized = errors.New("lumichera_service rejected credentials or timestamp")
+	ErrLumicheraServiceForbidden    = errors.New("lumichera_service denied permission")
+	ErrLumicheraServiceConflict     = errors.New("lumichera_service reported registration conflict")
+	ErrLumicheraServiceModeConflict = errors.New("lumichera_service reported plugin identity or mode conflict")
+	ErrLumicheraServiceUnreachable  = errors.New("lumichera_service reported service unreachable on /model/status")
+	ErrLumicheraServiceProbeFailed  = errors.New("lumichera_service health probe failed")
 )
 
-// NASError classifies NAS registration/unregistration failures for bounded retry decisions.
-type NASError struct {
+// LumicheraServiceError classifies lumichera_service registration/unregistration failures for bounded retry decisions.
+type LumicheraServiceError struct {
 	Method     string
 	StatusCode int
 	Code       string
@@ -58,7 +58,7 @@ type NASError struct {
 	Err        error
 }
 
-func (e *NASError) Error() string {
+func (e *LumicheraServiceError) Error() string {
 	if e == nil {
 		return ""
 	}
@@ -69,12 +69,12 @@ func (e *NASError) Error() string {
 		return e.Err.Error()
 	}
 	if e.StatusCode > 0 {
-		return fmt.Sprintf("NAS %s returned HTTP %d: %s", e.Method, e.StatusCode, e.Message)
+		return fmt.Sprintf("lumichera_service %s returned HTTP %d: %s", e.Method, e.StatusCode, e.Message)
 	}
 	return e.Message
 }
 
-func (e *NASError) Unwrap() error {
+func (e *LumicheraServiceError) Unwrap() error {
 	if e == nil {
 		return nil
 	}
@@ -91,22 +91,22 @@ func ClassifyRetry(err error) (retryable bool, manualAttention bool) {
 	if errors.Is(err, context.Canceled) {
 		return false, false
 	}
-	if errors.Is(err, ErrManifestInvalid) || errors.Is(err, ErrIdentityConflict) {
+	if errors.Is(err, ErrManifestInvalid) {
 		return false, true
 	}
-	if errors.Is(err, ErrNASBadRequest) ||
-		errors.Is(err, ErrNASUnauthorized) ||
-		errors.Is(err, ErrNASForbidden) ||
-		errors.Is(err, ErrNASModeConflict) {
+	if errors.Is(err, ErrLumicheraServiceBadRequest) ||
+		errors.Is(err, ErrLumicheraServiceUnauthorized) ||
+		errors.Is(err, ErrLumicheraServiceForbidden) ||
+		errors.Is(err, ErrLumicheraServiceModeConflict) {
 		return false, true
 	}
 
-	var nasErr *NASError
-	if errors.As(err, &nasErr) {
-		if nasErr.Network {
+	var svcErr *LumicheraServiceError
+	if errors.As(err, &svcErr) {
+		if svcErr.Network {
 			return true, false
 		}
-		switch nasErr.StatusCode {
+		switch svcErr.StatusCode {
 		case http.StatusRequestTimeout,
 			http.StatusTooManyRequests,
 			http.StatusBadGateway,
@@ -114,7 +114,7 @@ func ClassifyRetry(err error) (retryable bool, manualAttention bool) {
 			http.StatusGatewayTimeout:
 			return true, false
 		case http.StatusConflict:
-			if isNonRetryableConflict(nasErr.Code, nasErr.Message) {
+			if isNonRetryableConflict(svcErr.Code, svcErr.Message) {
 				return false, true
 			}
 			return true, false
@@ -160,7 +160,7 @@ func isNonRetryableConflict(code, msg string) bool {
 	return false
 }
 
-// ExternalRegisterRequest strictly matches Lumichera NAS external registration payload.
+// ExternalRegisterRequest strictly matches lumichera_service external registration payload.
 // Identity fields MUST originate exclusively from manifest.json.
 type ExternalRegisterRequest struct {
 	ID              string `json:"id"`
@@ -177,22 +177,22 @@ type ExternalRegisterRequest struct {
 	Homepage        string `json:"homepage"`
 }
 
-// NASClient handles hybrid-encrypted POST/DELETE /appstore/expand/register calls.
-type NASClient struct {
+// LumicheraServiceClient handles hybrid-encrypted POST/DELETE /appstore/expand/register calls.
+type LumicheraServiceClient struct {
 	HTTP *http.Client
 }
 
-func NewNASClient() *NASClient {
-	return &NASClient{
-		HTTP: &http.Client{Timeout: nasHTTPTimeout},
+func NewLumicheraServiceClient() *LumicheraServiceClient {
+	return &LumicheraServiceClient{
+		HTTP: &http.Client{Timeout: lumicheraServiceHTTPTimeout},
 	}
 }
 
-func (c *NASClient) httpClient() *http.Client {
+func (c *LumicheraServiceClient) httpClient() *http.Client {
 	if c != nil && c.HTTP != nil {
 		return c.HTTP
 	}
-	return &http.Client{Timeout: nasHTTPTimeout}
+	return &http.Client{Timeout: lumicheraServiceHTTPTimeout}
 }
 
 // ValidateAppID checks four-party primary key constraints.
@@ -208,15 +208,15 @@ func ValidateAppID(id string) error {
 func NormalizeHTTPURL(raw string) (string, error) {
 	s := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if s == "" {
-		return "", ErrInvalidNASURL
+		return "", ErrInvalidLumicheraServiceURL
 	}
 	u, err := url.Parse(s)
 	if err != nil || u.Host == "" || u.User != nil {
-		return "", ErrInvalidNASURL
+		return "", ErrInvalidLumicheraServiceURL
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
-		return "", ErrInvalidNASURL
+		return "", ErrInvalidLumicheraServiceURL
 	}
 	return scheme + "://" + u.Host + strings.TrimRight(u.Path, "/"), nil
 }
@@ -229,13 +229,13 @@ func IconPNGDataURL(pngBytes []byte) string {
 	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes)
 }
 
-// FetchPublicKey retrieves the NAS RSA public key from GET /config/rsa/publickey.
-func (c *NASClient) FetchPublicKey(ctx context.Context, nasURL string) ([]byte, error) {
-	base, err := NormalizeHTTPURL(nasURL)
+// FetchPublicKey retrieves the lumichera_service RSA public key from GET /config/rsa/publickey.
+func (c *LumicheraServiceClient) FetchPublicKey(ctx context.Context, targetURL string) ([]byte, error) {
+	base, err := NormalizeHTTPURL(targetURL)
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+nasPublicKeyPath, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+lumicheraServicePublicKeyPath, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -243,10 +243,10 @@ func (c *NASClient) FetchPublicKey(ctx context.Context, nasURL string) ([]byte, 
 
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
-		return nil, &NASError{
+		return nil, &LumicheraServiceError{
 			Method:  http.MethodGet,
 			Network: true,
-			Message: "fetch NAS public key failed",
+			Message: "fetch lumichera_service public key failed",
 			Err:     err,
 		}
 	}
@@ -254,16 +254,16 @@ func (c *NASClient) FetchPublicKey(ctx context.Context, nasURL string) ([]byte, 
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return nil, &NASError{
+		return nil, &LumicheraServiceError{
 			Method:  http.MethodGet,
 			Network: true,
-			Message: "read NAS public key response failed",
+			Message: "read lumichera_service public key response failed",
 			Err:     err,
 		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		code, msg := extractNASCodeAndMessage(body)
-		return nil, mapNASStatusError(http.MethodGet, resp.StatusCode, code, msg)
+		code, msg := extractLumicheraServiceCodeAndMessage(body)
+		return nil, mapLumicheraServiceStatusError(http.MethodGet, resp.StatusCode, code, msg)
 	}
 
 	var envelope struct {
@@ -272,11 +272,11 @@ func (c *NASClient) FetchPublicKey(ctx context.Context, nasURL string) ([]byte, 
 		} `json:"Data"`
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil {
-		return nil, fmt.Errorf("decode NAS public key JSON failed: %w", err)
+		return nil, fmt.Errorf("decode lumichera_service public key JSON failed: %w", err)
 	}
 	rawKey := bytes.TrimSpace(envelope.Data.PublicKey)
 	if len(rawKey) == 0 {
-		return nil, errors.New("NAS response missing Data.publickey")
+		return nil, errors.New("lumichera_service response missing Data.publickey")
 	}
 
 	pemBytes, err := decodePublicKeyField(rawKey)
@@ -284,7 +284,7 @@ func (c *NASClient) FetchPublicKey(ctx context.Context, nasURL string) ([]byte, 
 		return nil, err
 	}
 	if _, err := parseRSAPublicKey(pemBytes); err != nil {
-		return nil, fmt.Errorf("invalid NAS RSA public key: %w", err)
+		return nil, fmt.Errorf("invalid lumichera_service RSA public key: %w", err)
 	}
 	return pemBytes, nil
 }
@@ -324,17 +324,17 @@ func decodePublicKeyField(raw json.RawMessage) ([]byte, error) {
 }
 
 // Register sends POST /appstore/expand/register.
-func (c *NASClient) Register(ctx context.Context, nasURL string, req ExternalRegisterRequest) error {
-	return c.send(ctx, http.MethodPost, nasURL, req, true)
+func (c *LumicheraServiceClient) Register(ctx context.Context, targetURL string, req ExternalRegisterRequest) error {
+	return c.send(ctx, http.MethodPost, targetURL, req, true)
 }
 
 // Unregister sends DELETE /appstore/expand/register.
-func (c *NASClient) Unregister(ctx context.Context, nasURL string, req ExternalRegisterRequest) error {
-	return c.send(ctx, http.MethodDelete, nasURL, req, false)
+func (c *LumicheraServiceClient) Unregister(ctx context.Context, targetURL string, req ExternalRegisterRequest) error {
+	return c.send(ctx, http.MethodDelete, targetURL, req, false)
 }
 
-func (c *NASClient) send(ctx context.Context, method, nasURL string, req ExternalRegisterRequest, requireIcon bool) error {
-	base, err := NormalizeHTTPURL(nasURL)
+func (c *LumicheraServiceClient) send(ctx context.Context, method, targetURL string, req ExternalRegisterRequest, requireIcon bool) error {
+	base, err := NormalizeHTTPURL(targetURL)
 	if err != nil {
 		return err
 	}
@@ -391,7 +391,7 @@ func (c *NASClient) send(ctx context.Context, method, nasURL string, req Externa
 	}
 
 	form := url.Values{"info": {info}}
-	httpReq, err := http.NewRequestWithContext(ctx, method, base+nasRegisterPath, strings.NewReader(form.Encode()))
+	httpReq, err := http.NewRequestWithContext(ctx, method, base+lumicheraServiceRegisterPath, strings.NewReader(form.Encode()))
 	if err != nil {
 		return err
 	}
@@ -399,47 +399,47 @@ func (c *NASClient) send(ctx context.Context, method, nasURL string, req Externa
 
 	resp, err := c.httpClient().Do(httpReq)
 	if err != nil {
-		return &NASError{
+		return &LumicheraServiceError{
 			Method:  method,
 			Network: true,
-			Message: fmt.Sprintf("request NAS %s failed", method),
+			Message: fmt.Sprintf("request lumichera_service %s failed", method),
 			Err:     err,
 		}
 	}
 	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxNASErrBody))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxLumicheraServiceErrBody))
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return nil
 	}
-	code, msg := extractNASCodeAndMessage(body)
-	return mapNASStatusError(method, resp.StatusCode, code, msg)
+	code, msg := extractLumicheraServiceCodeAndMessage(body)
+	return mapLumicheraServiceStatusError(method, resp.StatusCode, code, msg)
 }
 
-func mapNASStatusError(method string, statusCode int, code, msg string) error {
+func mapLumicheraServiceStatusError(method string, statusCode int, code, msg string) error {
 	if msg == "" {
 		msg = fmt.Sprintf("HTTP %d", statusCode)
 	}
 	var sentinel error
 	switch statusCode {
 	case http.StatusBadRequest:
-		sentinel = ErrNASBadRequest
+		sentinel = ErrLumicheraServiceBadRequest
 	case http.StatusUnauthorized:
-		sentinel = ErrNASUnauthorized
+		sentinel = ErrLumicheraServiceUnauthorized
 	case http.StatusForbidden:
-		sentinel = ErrNASForbidden
+		sentinel = ErrLumicheraServiceForbidden
 	case http.StatusConflict:
 		if isNonRetryableConflict(code, msg) {
-			sentinel = ErrNASModeConflict
+			sentinel = ErrLumicheraServiceModeConflict
 		} else {
-			sentinel = ErrNASConflict
+			sentinel = ErrLumicheraServiceConflict
 		}
 	case http.StatusServiceUnavailable:
-		sentinel = ErrNASUnreachable
+		sentinel = ErrLumicheraServiceUnreachable
 	case http.StatusInternalServerError:
-		sentinel = ErrNASProbeFailed
+		sentinel = ErrLumicheraServiceProbeFailed
 	}
-	return &NASError{
+	return &LumicheraServiceError{
 		Method:     method,
 		StatusCode: statusCode,
 		Code:       code,
@@ -448,7 +448,7 @@ func mapNASStatusError(method string, statusCode int, code, msg string) error {
 	}
 }
 
-func extractNASCodeAndMessage(body []byte) (string, string) {
+func extractLumicheraServiceCodeAndMessage(body []byte) (string, string) {
 	body = bytes.TrimSpace(body)
 	if len(body) == 0 {
 		return "", ""
@@ -484,7 +484,7 @@ func extractNASCodeAndMessage(body []byte) (string, string) {
 	return "", s
 }
 
-func extractNASMessage(body []byte) string {
-	_, msg := extractNASCodeAndMessage(body)
+func extractLumicheraServiceMessage(body []byte) string {
+	_, msg := extractLumicheraServiceCodeAndMessage(body)
 	return msg
 }

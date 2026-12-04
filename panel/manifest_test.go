@@ -169,7 +169,7 @@ func TestManifestValidationRejectsInvalidCases(t *testing.T) {
 	}
 }
 
-func TestManifestSemVerAndLegacyConflict(t *testing.T) {
+func TestManifestSemVerAndVersionMatch(t *testing.T) {
 	for _, ok := range []string{"1.0.0", "2.1.3-rc.1", "0.1.0-alpha.0"} {
 		if err := ValidateSemVer(ok); err != nil {
 			t.Fatalf("expected valid semver %q, got %v", ok, err)
@@ -185,22 +185,6 @@ func TestManifestSemVerAndLegacyConflict(t *testing.T) {
 	m, err := LoadAndValidateManifest(dir)
 	if err != nil {
 		t.Fatal(err)
-	}
-
-	// Matching legacy identity -> no conflict
-	if err := CheckLegacyIdentityConflict(m, LegacyIdentityFields{
-		PluginID:    m.ID,
-		PluginName:  m.Name,
-		Author:      m.Author,
-		Description: m.Description,
-		Homepage:    m.Homepage,
-	}); err != nil {
-		t.Fatalf("expected no conflict for matching legacy fields, got %v", err)
-	}
-
-	// Conflicting plugin_id -> fail-closed
-	if err := CheckLegacyIdentityConflict(m, LegacyIdentityFields{PluginID: "custom-id"}); err == nil {
-		t.Fatal("expected identity conflict when legacy plugin_id differs")
 	}
 
 	// Version check

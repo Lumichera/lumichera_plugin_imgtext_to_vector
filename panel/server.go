@@ -1,12 +1,15 @@
 package panel
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -17,6 +20,10 @@ import (
 
 //go:embed static/index.html
 var staticFS embed.FS
+
+const maxStrictJSONBodyBytes = 1 << 20 // 1 MiB
+
+var ErrRequestBodyTooLarge = errors.New("request body exceeds 1 MiB limit")
 
 // IsLoopbackListenAddr reports whether listenAddr binds strictly to a loopback host
 // (127.0.0.1, ::1, or localhost). Any wildcard or non-loopback address returns false.
@@ -40,23 +47,23 @@ func IsLoopbackListenAddr(listenAddr string) bool {
 type Server struct {
 	store          *ConfigStore
 	manager        *ServiceManager
-	nas            *NASClient
+	serviceClient  *LumicheraServiceClient
 	reg            *RegistrationManager
 	pkgDir         string
 	panelAuthToken string
 }
 
-func NewServer(store *ConfigStore, manager *ServiceManager, nasClient *NASClient, pkgDir string) *Server {
-	if nasClient == nil {
-		nasClient = NewNASClient()
+func NewServer(store *ConfigStore, manager *ServiceManager, serviceClient *LumicheraServiceClient, pkgDir string) *Server {
+	if serviceClient == nil {
+		serviceClient = NewLumicheraServiceClient()
 	}
-	reg := NewRegistrationManager(store, manager, nasClient, pkgDir)
+	reg := NewRegistrationManager(store, manager, serviceClient, pkgDir)
 	return &Server{
-		store:   store,
-		manager: manager,
-		nas:     nasClient,
-		reg:     reg,
-		pkgDir:  pkgDir,
+		store:         store,
+		manager:       manager,
+		serviceClient: serviceClient,
+		reg:           reg,
+		pkgDir:        pkgDir,
 	}
 }
 
@@ -107,11 +114,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/service/load", api(s.handleModelLoad))
 	mux.HandleFunc("/api/service/test", api(s.handleVectorTest))
 	mux.HandleFunc("/api/logs/clear", api(s.handleClearLogs))
-	mux.HandleFunc("/api/nas/register", api(s.handleNASAddAndRegister))
-	mux.HandleFunc("/api/nas/{i}/register", api(s.handleNASReregister))
-	mux.HandleFunc("/api/nas/{i}/unregister", api(s.handleNASUnregister))
-	mux.HandleFunc("/api/nas/{i}/cleanup-orphans", api(s.handleNASCleanupOrphans))
-	mux.HandleFunc("/api/nas/{i}", api(s.handleNASDelete))
+	mux.HandleFunc("/api/lumichera_service/register", api(s.handleLumicheraServiceAddAndRegister))
+	mux.HandleFunc("/api/lumichera_service/{i}/register", api(s.handleLumicheraServiceReregister))
+	mux.HandleFunc("/api/lumichera_service/{i}/unregister", api(s.handleLumicheraServiceUnregister))
+	mux.HandleFunc("/api/lumichera_service/{i}/cleanup-orphans", api(s.handleLumicheraServiceCleanupOrphans))
+	mux.HandleFunc("/api/lumichera_service/{i}", api(s.handleLumicheraServiceDelete))
 	return mux
 }
 
@@ -135,13 +142,21 @@ func (s *Server) withPanelAuth(next http.HandlerFunc) http.HandlerFunc {
 
 func (s *Server) statePayload() map[string]any {
 	mv := s.reg.ManifestView()
+	cfg := s.store.Get()
+	models, err := modelAliases(cfg.ModelsConfig, s.pkgDir)
+	modelsError := ""
+	if err != nil {
+		models = []ModelAlias{}
+		modelsError = err.Error()
+	}
 	return map[string]any{
-		"config":        s.store.Get().View(),
+		"config":        cfg.View(),
 		"config_path":   s.store.Path(),
 		"manifest":      mv,
 		"service":       s.manager.Snapshot(),
 		"logs":          s.manager.Logs(),
-		"models":        SupportedModels,
+		"models":        models,
+		"models_error":  modelsError,
 		"devices":       []string{"auto", "cpu", "cu124", "cu126", "cu128", "cu129"},
 		"version":       mv.Version,
 		"panel_auth_on": s.panelAuthToken != "",
@@ -162,45 +177,85 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.reg.IsStopping() {
-		writeErr(w, http.StatusConflict, formatNASError(ErrManagerStopping))
+		writeErr(w, http.StatusConflict, formatLumicheraServiceError(ErrManagerStopping))
 		return
 	}
-	// Identity fields are NOT accepted here; manifest.json is the single source of truth.
+	// Identity fields and legacy/unknown fields are strictly rejected; manifest.json is the single source of truth.
 	var req struct {
-		PythonPath        string `json:"python_path"`
-		EntryScript       string `json:"entry_script"`
-		ServiceHost       string `json:"service_host"`
-		ServicePort       int    `json:"service_port"`
-		AdvertiseURL      string `json:"advertise_url"`
-		ModelName         string `json:"model_name"`
-		ModelsConfig      string `json:"models_config"`
-		ModelsRoot        string `json:"models_root"`
-		ModelWeightSHA256 string `json:"model_weight_sha256"`
-		ModelVersion      string `json:"model_version"`
-		AutoLoad          bool   `json:"auto_load"`
-		AutoStart         bool   `json:"auto_start"`
-		TorchDevice       string `json:"torch_device"`
+		PythonPath        *string     `json:"python_path"`
+		EntryScript       *string     `json:"entry_script"`
+		ServiceHost       *string     `json:"service_host"`
+		ServicePort       *int        `json:"service_port"`
+		AdvertiseURL      *string     `json:"advertise_url"`
+		ModelName         *ModelAlias `json:"model_name"`
+		ModelsConfig      *string     `json:"models_config"`
+		ModelsRoot        *string     `json:"models_root"`
+		ModelWeightSHA256 *string     `json:"model_weight_sha256"`
+		ModelVersion      *string     `json:"model_version"`
+		AutoLoad          *bool       `json:"auto_load"`
+		AutoStart         *bool       `json:"auto_start"`
+		TorchDevice       *string     `json:"torch_device"`
 	}
-	if err := readJSON(r, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+	if err := readJSONStrict(r, &req); err != nil {
+		writeReadJSONErr(w, err)
 		return
 	}
 
 	before := s.store.Get()
 	after, err := s.store.Update(func(c *Config) error {
-		c.PythonPath = req.PythonPath
-		c.EntryScript = req.EntryScript
-		c.ServiceHost = req.ServiceHost
-		c.ServicePort = req.ServicePort
-		c.AdvertiseURL = req.AdvertiseURL
-		c.ModelName = req.ModelName
-		c.ModelsConfig = req.ModelsConfig
-		c.ModelsRoot = req.ModelsRoot
-		c.ModelWeightSHA256 = req.ModelWeightSHA256
-		c.ModelVersion = req.ModelVersion
-		c.AutoLoad = req.AutoLoad
-		c.AutoStart = req.AutoStart
-		c.TorchDevice = req.TorchDevice
+		if req.PythonPath != nil {
+			c.PythonPath = *req.PythonPath
+		}
+		if req.EntryScript != nil {
+			c.EntryScript = *req.EntryScript
+		}
+		if req.ServiceHost != nil {
+			c.ServiceHost = *req.ServiceHost
+		}
+		if req.ServicePort != nil {
+			c.ServicePort = *req.ServicePort
+		}
+		if req.AdvertiseURL != nil {
+			c.AdvertiseURL = *req.AdvertiseURL
+		}
+		previousName, previousRegistry := c.ModelName, c.ModelsConfig
+		if req.ModelsConfig != nil {
+			c.ModelsConfig = strings.TrimSpace(*req.ModelsConfig)
+		}
+		if req.ModelName != nil {
+			c.ModelName = ModelAlias(strings.TrimSpace(string(*req.ModelName)))
+			if c.ModelName != "" {
+				if err := validateModelAlias(c.ModelName, c.ModelsConfig, s.pkgDir); err != nil {
+					return err
+				}
+			}
+		} else if c.ModelsConfig != previousRegistry && c.ModelName != "" {
+			if err := validateModelAlias(c.ModelName, c.ModelsConfig, s.pkgDir); err != nil {
+				c.ModelName = ""
+			}
+		}
+		if c.ModelName != previousName || c.ModelsConfig != previousRegistry {
+			c.ModelWeightSHA256 = ""
+			c.ModelVersion = ""
+		}
+		if req.ModelsRoot != nil {
+			c.ModelsRoot = *req.ModelsRoot
+		}
+		if req.ModelWeightSHA256 != nil {
+			c.ModelWeightSHA256 = *req.ModelWeightSHA256
+		}
+		if req.ModelVersion != nil {
+			c.ModelVersion = *req.ModelVersion
+		}
+		if req.AutoLoad != nil {
+			c.AutoLoad = *req.AutoLoad
+		}
+		if req.AutoStart != nil {
+			c.AutoStart = *req.AutoStart
+		}
+		if req.TorchDevice != nil {
+			c.TorchDevice = *req.TorchDevice
+		}
 		return nil
 	})
 	if err != nil {
@@ -232,7 +287,7 @@ func (s *Server) handleTokenRegenerate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.reg.IsStopping() {
-		writeErr(w, http.StatusConflict, formatNASError(ErrManagerStopping))
+		writeErr(w, http.StatusConflict, formatLumicheraServiceError(ErrManagerStopping))
 		return
 	}
 	tok, err := GenerateToken()
@@ -269,7 +324,7 @@ func (s *Server) handleServiceStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.reg.IsStopping() {
-		writeErr(w, http.StatusConflict, formatNASError(ErrManagerStopping))
+		writeErr(w, http.StatusConflict, formatLumicheraServiceError(ErrManagerStopping))
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
@@ -287,7 +342,11 @@ func (s *Server) handleServiceStop(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	releaseGate := s.reg.AcquireStopGate()
+	releaseGate, ok := s.reg.tryAcquireStopGate()
+	if !ok {
+		writeErr(w, http.StatusConflict, formatLumicheraServiceError(ErrManagerStopping))
+		return
+	}
 	defer releaseGate()
 
 	unregErr := s.reg.UnregisterAllBeforeStop(r.Context())
@@ -295,9 +354,9 @@ func (s *Server) handleServiceStop(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	msg := "服务已停止（已按旧快照完成 NAS 注销）"
+	msg := "服务已停止（已按旧快照完成 lumichera_service 注销）"
 	if unregErr != nil {
-		msg = "服务已停止，但部分 NAS 注销未完成（已保留旧快照供重试）: " + unregErr.Error()
+		msg = "服务已停止，但部分 lumichera_service 注销未完成（已保留旧快照供重试）: " + unregErr.Error()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": msg, "state": s.statePayload()})
 }
@@ -307,24 +366,37 @@ func (s *Server) handleServiceRestart(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if s.reg.IsStopping() {
-		writeErr(w, http.StatusConflict, formatNASError(ErrManagerStopping))
+	s.restartService(w, r, nil)
+}
+
+func (s *Server) restartService(w http.ResponseWriter, r *http.Request, selected *modelSelection) {
+	releaseGate, ok := s.reg.tryAcquireStopGate()
+	if !ok {
+		writeErr(w, http.StatusConflict, formatLumicheraServiceError(ErrManagerStopping))
 		return
 	}
+	defer releaseGate()
+
 	if s.manager.Snapshot().Running {
-		releaseGate := s.reg.AcquireStopGate()
 		_ = s.reg.UnregisterAllBeforeStop(r.Context())
-		_ = s.manager.Stop()
-		releaseGate()
+		if err := s.manager.Stop(); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	if err := s.manager.Start(ctx); err != nil {
+	if err := s.manager.start(ctx, selected); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	releaseGate()
 	s.reg.OnServiceStarted()
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "服务已重启", "state": s.statePayload()})
+	message := "服务已重启"
+	if selected != nil {
+		message += "，正在加载 " + string(selected.Name)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": message, "state": s.statePayload()})
 }
 
 func (s *Server) handleModelLoad(w http.ResponseWriter, r *http.Request) {
@@ -333,25 +405,44 @@ func (s *Server) handleModelLoad(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		ModelName    string `json:"model_name"`
-		SHA256       string `json:"sha256"`
-		ModelVersion string `json:"model_version"`
+		ModelName    ModelAlias `json:"model_name"`
+		SHA256       *string    `json:"sha256"`
+		ModelVersion *string    `json:"model_version"`
+		Restart      bool       `json:"restart"`
 	}
-	_ = readJSON(r, &req)
+	if r.ContentLength != 0 {
+		if err := readJSONStrict(r, &req); err != nil {
+			writeReadJSONErr(w, err)
+			return
+		}
+	}
 	cfg := s.store.Get()
-	name := strings.TrimSpace(req.ModelName)
-	if name == "" {
-		name = cfg.ModelName
+	selected := cfg.modelSelection()
+	name := ModelAlias(strings.TrimSpace(string(req.ModelName)))
+	if name != "" && name != selected.Name {
+		selected = modelSelection{Name: name}
 	}
-	sha := strings.TrimSpace(req.SHA256)
-	if sha == "" {
-		sha = cfg.ModelWeightSHA256
+	if err := validateModelAlias(selected.Name, cfg.ModelsConfig, s.pkgDir); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
 	}
-	ver := strings.TrimSpace(req.ModelVersion)
-	if ver == "" {
-		ver = cfg.ModelVersion
+	if req.SHA256 != nil {
+		selected.SHA256 = strings.TrimSpace(*req.SHA256)
 	}
-	if err := s.manager.LoadModel(name, sha, ver); err != nil {
+	if req.ModelVersion != nil {
+		selected.Version = strings.TrimSpace(*req.ModelVersion)
+	}
+	if selected.SHA256 != "" {
+		if _, err := hex.DecodeString(selected.SHA256); len(selected.SHA256) != 64 || err != nil {
+			writeErr(w, http.StatusBadRequest, "sha256 必须留空或填写 64 位十六进制摘要")
+			return
+		}
+	}
+	if req.Restart {
+		s.restartService(w, r, &selected)
+		return
+	}
+	if err := s.manager.LoadModel(string(selected.Name), selected.SHA256, selected.Version); err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{
 			"ok":    false,
 			"error": err.Error(),
@@ -359,7 +450,7 @@ func (s *Server) handleModelLoad(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "模型加载完成: " + name, "state": s.statePayload()})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "模型加载完成: " + string(selected.Name), "state": s.statePayload()})
 }
 
 func (s *Server) handleVectorTest(w http.ResponseWriter, r *http.Request) {
@@ -394,7 +485,7 @@ func (s *Server) handleClearLogs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "state": s.statePayload()})
 }
 
-func (s *Server) handleNASAddAndRegister(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleLumicheraServiceAddAndRegister(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
@@ -403,12 +494,12 @@ func (s *Server) handleNASAddAndRegister(w http.ResponseWriter, r *http.Request)
 		Name string `json:"name"`
 		URL  string `json:"url"`
 	}
-	if err := readJSON(r, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+	if err := readJSONStrict(r, &req); err != nil {
+		writeReadJSONErr(w, err)
 		return
 	}
 	if _, err := NormalizeHTTPURL(req.URL); err != nil {
-		writeErr(w, http.StatusBadRequest, "请输入合法的 NAS 地址（如 http://127.0.0.1:8962）")
+		writeErr(w, http.StatusBadRequest, "请输入合法的 lumichera_service 地址（如 http://127.0.0.1:8962）")
 		return
 	}
 
@@ -418,12 +509,12 @@ func (s *Server) handleNASAddAndRegister(w http.ResponseWriter, r *http.Request)
 		status := http.StatusBadGateway
 		if errors.Is(err, ErrManagerStopping) {
 			status = http.StatusConflict
-		} else if errors.Is(err, ErrManifestInvalid) || errors.Is(err, ErrIdentityConflict) || errors.Is(err, ErrInvalidNASURL) || errors.Is(err, ErrServiceURLReq) || errors.Is(err, ErrServiceKeyReq) {
+		} else if errors.Is(err, ErrManifestInvalid) || errors.Is(err, ErrInvalidLumicheraServiceURL) || errors.Is(err, ErrServiceURLReq) || errors.Is(err, ErrServiceKeyReq) {
 			status = http.StatusBadRequest
 		}
 		writeJSON(w, status, map[string]any{
 			"ok":    false,
-			"error": formatNASError(err),
+			"error": formatLumicheraServiceError(err),
 			"state": s.statePayload(),
 		})
 		return
@@ -435,14 +526,14 @@ func (s *Server) handleNASAddAndRegister(w http.ResponseWriter, r *http.Request)
 	})
 }
 
-func (s *Server) handleNASReregister(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleLumicheraServiceReregister(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
 	idx, ok := parseIndex(r)
 	if !ok {
-		writeErr(w, http.StatusBadRequest, "NAS 目标不存在")
+		writeErr(w, http.StatusBadRequest, "lumichera_service 目标不存在")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
@@ -451,12 +542,12 @@ func (s *Server) handleNASReregister(w http.ResponseWriter, r *http.Request) {
 		status := http.StatusBadGateway
 		if errors.Is(err, ErrManagerStopping) {
 			status = http.StatusConflict
-		} else if errors.Is(err, ErrTargetNotFound) || errors.Is(err, ErrManifestInvalid) || errors.Is(err, ErrIdentityConflict) {
+		} else if errors.Is(err, ErrTargetNotFound) || errors.Is(err, ErrManifestInvalid) {
 			status = http.StatusBadRequest
 		}
 		writeJSON(w, status, map[string]any{
 			"ok":    false,
-			"error": formatNASError(err),
+			"error": formatLumicheraServiceError(err),
 			"state": s.statePayload(),
 		})
 		return
@@ -468,14 +559,14 @@ func (s *Server) handleNASReregister(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleNASUnregister(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleLumicheraServiceUnregister(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
 	idx, ok := parseIndex(r)
 	if !ok {
-		writeErr(w, http.StatusBadRequest, "NAS 目标不存在")
+		writeErr(w, http.StatusBadRequest, "lumichera_service 目标不存在")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
@@ -487,7 +578,7 @@ func (s *Server) handleNASUnregister(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, status, map[string]any{
 			"ok":    false,
-			"error": formatNASError(err),
+			"error": formatLumicheraServiceError(err),
 			"state": s.statePayload(),
 		})
 		return
@@ -499,14 +590,14 @@ func (s *Server) handleNASUnregister(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleNASCleanupOrphans(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleLumicheraServiceCleanupOrphans(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
 	idx, ok := parseIndex(r)
 	if !ok {
-		writeErr(w, http.StatusBadRequest, "NAS 目标不存在")
+		writeErr(w, http.StatusBadRequest, "lumichera_service 目标不存在")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
@@ -518,7 +609,7 @@ func (s *Server) handleNASCleanupOrphans(w http.ResponseWriter, r *http.Request)
 		}
 		writeJSON(w, status, map[string]any{
 			"ok":    false,
-			"error": formatNASError(err),
+			"error": formatLumicheraServiceError(err),
 			"state": s.statePayload(),
 		})
 		return
@@ -530,14 +621,14 @@ func (s *Server) handleNASCleanupOrphans(w http.ResponseWriter, r *http.Request)
 	})
 }
 
-func (s *Server) handleNASDelete(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleLumicheraServiceDelete(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodDelete {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
 	idx, ok := parseIndex(r)
 	if !ok {
-		writeErr(w, http.StatusBadRequest, "NAS 目标不存在")
+		writeErr(w, http.StatusBadRequest, "lumichera_service 目标不存在")
 		return
 	}
 	force := strings.EqualFold(r.URL.Query().Get("force"), "true") || r.URL.Query().Get("force") == "1"
@@ -550,14 +641,14 @@ func (s *Server) handleNASDelete(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, status, map[string]any{
 			"ok":    false,
-			"error": formatNASError(err),
+			"error": formatLumicheraServiceError(err),
 			"state": s.statePayload(),
 		})
 		return
 	}
-	msg := "已移除 NAS 目标"
+	msg := "已移除 lumichera_service 目标"
 	if force {
-		msg = "已强制清理本地 NAS 目标记录（如远端仍有残留请人工核查）"
+		msg = "已强制清理本地 lumichera_service 目标记录（如远端仍有残留请人工核查）"
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
@@ -566,24 +657,22 @@ func (s *Server) handleNASDelete(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func formatNASError(err error) string {
+func formatLumicheraServiceError(err error) string {
 	switch {
 	case errors.Is(err, ErrManagerStopping):
 		return "注册管理器正在停服/关闭中，已拒绝新的注册或配置协调请求"
 	case errors.Is(err, ErrManifestInvalid):
 		return "Manifest 校验失败，已阻断注册: " + err.Error()
-	case errors.Is(err, ErrIdentityConflict):
-		return "旧配置身份字段与 manifest.json 冲突，已阻断注册: " + err.Error()
-	case errors.Is(err, ErrNASModeConflict):
-		return "NAS 返回模式或身份冲突（不自动重试）: " + err.Error()
-	case errors.Is(err, ErrNASForbidden):
-		return "NAS 拒绝权限（403，不自动重试）: " + err.Error()
-	case errors.Is(err, ErrNASUnreachable):
-		return "NAS 无法回调探测本服务的 /model/status（503）：请先启动服务并确保对外上报地址可达（" + err.Error() + "）"
-	case errors.Is(err, ErrNASUnauthorized):
-		return "NAS 拒绝凭据或时间戳（401，不自动重试）：请检查时钟偏差与 Token（" + err.Error() + "）"
-	case errors.Is(err, ErrNASProbeFailed):
-		return "NAS 探活异常（500，等待人工检查）：服务模型状态可能为 failed（" + err.Error() + "）"
+	case errors.Is(err, ErrLumicheraServiceModeConflict):
+		return "lumichera_service 返回模式或身份冲突（不自动重试）: " + err.Error()
+	case errors.Is(err, ErrLumicheraServiceForbidden):
+		return "lumichera_service 拒绝权限（403，不自动重试）: " + err.Error()
+	case errors.Is(err, ErrLumicheraServiceUnreachable):
+		return "lumichera_service 无法回调探测本服务的 /model/status（503）：请先启动服务并确保对外上报地址可达（" + err.Error() + "）"
+	case errors.Is(err, ErrLumicheraServiceUnauthorized):
+		return "lumichera_service 拒绝凭据或时间戳（401，不自动重试）：请检查时钟偏差与 Token（" + err.Error() + "）"
+	case errors.Is(err, ErrLumicheraServiceProbeFailed):
+		return "lumichera_service 探活异常（500，等待人工检查）：服务模型状态可能为 failed（" + err.Error() + "）"
 	case errors.Is(err, ErrUnregisterBeforeDel):
 		return "注销或残留清理失败，已保留目标与旧快照以便重试；如确认远端已清理可使用强制清理（" + err.Error() + "）"
 	default:
@@ -599,6 +688,47 @@ func parseIndex(r *http.Request) (int, bool) {
 func readJSON(r *http.Request, dst any) error {
 	defer r.Body.Close()
 	return json.NewDecoder(r.Body).Decode(dst)
+}
+
+func readJSONStrict(r *http.Request, dst any) error {
+	defer r.Body.Close()
+	if r.ContentLength > maxStrictJSONBodyBytes {
+		return ErrRequestBodyTooLarge
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxStrictJSONBodyBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(raw) > maxStrictJSONBodyBytes {
+		return ErrRequestBodyTooLarge
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return errors.New("empty JSON body")
+	}
+	if trimmed[0] != '{' {
+		return errors.New("JSON body must be an object")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		if err == nil {
+			return errors.New("unexpected trailing JSON value")
+		}
+		return fmt.Errorf("trailing data: %w", err)
+	}
+	return nil
+}
+
+func writeReadJSONErr(w http.ResponseWriter, err error) {
+	if errors.Is(err, ErrRequestBodyTooLarge) {
+		writeErr(w, http.StatusRequestEntityTooLarge, err.Error())
+		return
+	}
+	writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

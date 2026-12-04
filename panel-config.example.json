@@ -11,5 +11,5 @@
   "auto_load": true,
   "auto_start": false,
   "torch_device": "auto",
-  "nas_targets": []
+  "lumichera_service_targets": []
 }

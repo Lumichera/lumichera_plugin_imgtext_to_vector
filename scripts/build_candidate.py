@@ -4,7 +4,7 @@
 1. 固定白名单打包：仅包含 manifest.json、icon.png、DEPLOYMENT.md、README.md，
    以及仅在许可依据确认后通过 --include-license 引入的 LICENSE；
 2. 严禁包含 Python/Go 源码、测试、venv、wheel、模型权重、日志、缓存、panel-config.json、
-   models.json、真实 Token 或 NAS 地址；
+   models.json、真实 Token 或 lumichera_service 地址；
 3. 严格输出官方 V1 release-assets.json（schema_version=1 + 非空 artifacts[{file, os, arch}]），
    同时将候选标记、artifact_sha256、pending_release_gates 写入独立的 candidate-metadata.json；
 4. name 按 UTF-8 字节数 <= 32 校验，icon.png 校验 IHDR 尺寸 <= 1024x1024；
@@ -150,24 +150,66 @@ def _validate_manifest_dict(m: dict) -> list[str]:
     return errs
 
 
-def _load_local_sensitive_values() -> list[str]:
-    """从本地未入库的 panel-config.json 读取真实 Token/NAS 地址用于泄漏扫描（绝不打印原值）。"""
+def _append_sensitive_url(secrets: list[str], seen: set[str], raw_url: object) -> None:
+    if not isinstance(raw_url, str):
+        return
+    u = raw_url.strip()
+    if not u or u.startswith("http://127.0.0.1:18080") or u in seen:
+        return
+    seen.add(u)
+    secrets.append(u)
+
+
+def _collect_snapshot_sensitive_urls(secrets: list[str], seen: set[str], snap: object) -> None:
+    if not isinstance(snap, dict):
+        return
+    for key, val in snap.items():
+        if isinstance(key, str) and key.lower() in ("lumichera_service_url", "nas_url"):
+            _append_sensitive_url(secrets, seen, val)
+
+
+def _load_local_sensitive_values(panel_config_path: Path | None = None) -> list[str]:
+    """从本地未入库的 panel-config.json 读取真实 Token 及新旧格式 lumichera_service 地址用于泄漏扫描（绝不打印原值）。"""
     secrets: list[str] = []
-    local_cfg = REPO_ROOT / "panel-config.json"
+    seen: set[str] = set()
+    local_cfg = panel_config_path if panel_config_path is not None else (REPO_ROOT / "panel-config.json")
     if not local_cfg.is_file():
         return secrets
     try:
         data = json.loads(local_cfg.read_text(encoding="utf-8"))
     except Exception:
         return secrets
-    tok = str(data.get("token") or "").strip()
-    if len(tok) >= 16:
-        secrets.append(tok)
-    for tgt in data.get("nas_targets") or []:
-        if isinstance(tgt, dict):
-            u = str(tgt.get("url") or "").strip()
-            if u and not u.startswith("http://127.0.0.1:18080"):
-                secrets.append(u)
+    if not isinstance(data, dict):
+        return secrets
+    for key, val in data.items():
+        if isinstance(key, str) and key.lower() == "token":
+            tok = str(val or "").strip()
+            if len(tok) >= 16 and tok not in seen:
+                seen.add(tok)
+                secrets.append(tok)
+    # 无论面板加载时会忽略哪一套顶层键（含大小写变体），泄漏扫描均同时检查新旧两套目标数组及其三类嵌套快照中的两种 URL 键。
+    for key, raw_targets in data.items():
+        if not isinstance(key, str) or key.lower() not in ("lumichera_service_targets", "nas_targets"):
+            continue
+        if not isinstance(raw_targets, list):
+            continue
+        for tgt in raw_targets:
+            if not isinstance(tgt, dict):
+                continue
+            for tkey, tval in tgt.items():
+                if not isinstance(tkey, str):
+                    continue
+                low_tkey = tkey.lower()
+                if low_tkey == "url":
+                    _append_sensitive_url(secrets, seen, tval)
+                elif low_tkey in ("active_snapshot", "pending_snapshot"):
+                    _collect_snapshot_sensitive_urls(secrets, seen, tval)
+                elif low_tkey == "orphan_snapshots" and isinstance(tval, list):
+                    for orphan in tval:
+                        if isinstance(orphan, dict):
+                            for okey, oval in orphan.items():
+                                if isinstance(okey, str) and okey.lower() == "snapshot":
+                                    _collect_snapshot_sensitive_urls(secrets, seen, oval)
     return secrets
 
 
@@ -282,13 +324,15 @@ def inspect_candidate(
     zip_path: Path,
     assets_path: Path | None = None,
     meta_path: Path | None = None,
+    *,
+    panel_config_path: Path | None = None,
 ) -> dict:
     if not zip_path.is_file():
         raise RuntimeError(f"ZIP not found: {zip_path}")
 
     zip_bytes = zip_path.read_bytes()
     actual_sha = hashlib.sha256(zip_bytes).hexdigest()
-    local_secrets = _load_local_sensitive_values()
+    local_secrets = _load_local_sensitive_values(panel_config_path)
 
     findings: list[str] = []
     unpacked_total = 0

@@ -20,7 +20,7 @@ const (
 )
 
 var (
-	ErrTargetNotFound       = errors.New("NAS target not found")
+	ErrTargetNotFound       = errors.New("lumichera_service target not found")
 	ErrUnregisterBeforeDel  = errors.New("unregister failed; target retained for retry or explicit force cleanup")
 	ErrModelHealthFailed    = errors.New("local model status is failed; fix model before registering")
 	ErrRegistrationCanceled = errors.New("registration superseded by newer generation")
@@ -28,14 +28,14 @@ var (
 )
 
 // RegistrationManager coordinates independent desired/current/generation state machines
-// per NAS target with manager-owned worker lifecycles (decoupled from caller HTTP contexts),
+// per lumichera_service target with manager-owned worker lifecycles (decoupled from caller HTTP contexts),
 // write-ahead orphan persistence, compensating DELETE on stale or unknown-outcome POST,
 // per-target worker waiting on explicit unregister, and shutdown admission gating.
 type RegistrationManager struct {
-	store   *ConfigStore
-	manager *ServiceManager
-	nas     *NASClient
-	pkgDir  string
+	store         *ConfigStore
+	manager       *ServiceManager
+	serviceClient *LumicheraServiceClient
+	pkgDir        string
 
 	MaxRetries      int
 	BaseBackoff     time.Duration
@@ -48,7 +48,7 @@ type RegistrationManager struct {
 	lifeCancel context.CancelFunc
 
 	mu                sync.Mutex
-	workers           map[string]*targetWorker // keyed by lower-cased normalized NAS URL
+	workers           map[string]*targetWorker // keyed by lower-cased normalized lumichera_service URL
 	targetOps         map[string]chan struct{} // per-target 1-buffered semaphore serializing remote ops
 	shutdownCtx       context.Context          // non-nil while UnregisterAllBeforeStop is active
 	permanentShutdown bool
@@ -62,15 +62,15 @@ type targetWorker struct {
 	done   chan struct{}
 }
 
-func NewRegistrationManager(store *ConfigStore, manager *ServiceManager, nas *NASClient, pkgDir string) *RegistrationManager {
-	if nas == nil {
-		nas = NewNASClient()
+func NewRegistrationManager(store *ConfigStore, manager *ServiceManager, serviceClient *LumicheraServiceClient, pkgDir string) *RegistrationManager {
+	if serviceClient == nil {
+		serviceClient = NewLumicheraServiceClient()
 	}
 	lifeCtx, lifeCancel := context.WithCancel(context.Background())
 	return &RegistrationManager{
 		store:           store,
 		manager:         manager,
-		nas:             nas,
+		serviceClient:   serviceClient,
 		pkgDir:          pkgDir,
 		MaxRetries:      defaultMaxRetries,
 		BaseBackoff:     defaultBaseBackoff,
@@ -84,10 +84,10 @@ func NewRegistrationManager(store *ConfigStore, manager *ServiceManager, nas *NA
 	}
 }
 
-// acquireTargetOp acquires per-target mutual exclusion for remote NAS reconciliation
+// acquireTargetOp acquires per-target mutual exclusion for remote lumichera_service reconciliation
 // and orphan recovery operations, bounded by ctx so timeouts/shutdown never deadlock.
-func (r *RegistrationManager) acquireTargetOp(ctx context.Context, nasURL string) (func(), error) {
-	key := targetKey(nasURL)
+func (r *RegistrationManager) acquireTargetOp(ctx context.Context, targetURL string) (func(), error) {
+	key := targetKey(targetURL)
 	r.mu.Lock()
 	sem, ok := r.targetOps[key]
 	if !ok {
@@ -119,8 +119,21 @@ func (r *RegistrationManager) BeginShutdown() {
 // window and returns a release function to re-open admission once the service stops.
 func (r *RegistrationManager) AcquireStopGate() func() {
 	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.acquireStopGateLocked()
+}
+
+func (r *RegistrationManager) tryAcquireStopGate() (func(), bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.isStoppingLocked() {
+		return nil, false
+	}
+	return r.acquireStopGateLocked(), true
+}
+
+func (r *RegistrationManager) acquireStopGateLocked() func() {
 	r.stopGateCount++
-	r.mu.Unlock()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
@@ -144,13 +157,10 @@ func (r *RegistrationManager) isStoppingLocked() bool {
 	return r.permanentShutdown || r.stopGateCount > 0
 }
 
-// ResolveManifest strictly loads manifest.json and enforces legacy identity & version checks.
+// ResolveManifest strictly loads manifest.json and enforces version checks.
 func (r *RegistrationManager) ResolveManifest() (*Manifest, error) {
 	m, err := LoadAndValidateManifest(r.pkgDir)
 	if err != nil {
-		return nil, err
-	}
-	if err := CheckLegacyIdentityConflict(m, r.store.LegacyIdentity()); err != nil {
 		return nil, err
 	}
 	if err := CheckVersionMatch(m, r.ExpectedVersion); err != nil {
@@ -165,8 +175,8 @@ func (r *RegistrationManager) ManifestView() ManifestView {
 	return ManifestStatusView(m, err)
 }
 
-func (r *RegistrationManager) buildPendingSnapshot(nasURL string, m *Manifest) (*RegistrationSnapshot, error) {
-	normNAS, err := NormalizeHTTPURL(nasURL)
+func (r *RegistrationManager) buildPendingSnapshot(targetURL string, m *Manifest) (*RegistrationSnapshot, error) {
+	normTarget, err := NormalizeHTTPURL(targetURL)
 	if err != nil {
 		return nil, err
 	}
@@ -180,7 +190,7 @@ func (r *RegistrationManager) buildPendingSnapshot(nasURL string, m *Manifest) (
 		return nil, ErrServiceKeyReq
 	}
 	return &RegistrationSnapshot{
-		NASURL:          normNAS,
+		LumicheraServiceURL:          normTarget,
 		ServiceURL:      advURL,
 		Token:           tok,
 		ID:              m.ID,
@@ -195,8 +205,8 @@ func (r *RegistrationManager) buildPendingSnapshot(nasURL string, m *Manifest) (
 	}, nil
 }
 
-func targetKey(nasURL string) string {
-	return strings.ToLower(strings.TrimRight(strings.TrimSpace(nasURL), "/"))
+func targetKey(targetURL string) string {
+	return strings.ToLower(strings.TrimRight(strings.TrimSpace(targetURL), "/"))
 }
 
 func (r *RegistrationManager) cancelWorkerLocked(key string) chan struct{} {
@@ -209,7 +219,7 @@ func (r *RegistrationManager) cancelWorkerLocked(key string) chan struct{} {
 	return nil
 }
 
-// CancelAllRetries cancels all active registration/retry workers across all NAS targets.
+// CancelAllRetries cancels all active registration/retry workers across all lumichera_service targets.
 func (r *RegistrationManager) CancelAllRetries() {
 	r.mu.Lock()
 	for k, w := range r.workers {
@@ -219,10 +229,10 @@ func (r *RegistrationManager) CancelAllRetries() {
 	r.mu.Unlock()
 }
 
-// waitTargetWorker cancels the active worker for nasURL and waits for it to finish
+// waitTargetWorker cancels the active worker for targetURL and waits for it to finish
 // (including any compensating DELETE and orphan persistence) within ctx.
-func (r *RegistrationManager) waitTargetWorker(ctx context.Context, nasURL string) error {
-	key := targetKey(nasURL)
+func (r *RegistrationManager) waitTargetWorker(ctx context.Context, targetURL string) error {
+	key := targetKey(targetURL)
 	r.mu.Lock()
 	done := r.cancelWorkerLocked(key)
 	r.mu.Unlock()
@@ -258,14 +268,14 @@ func (r *RegistrationManager) compensationContext() (context.Context, context.Ca
 	return context.WithTimeout(context.Background(), r.attemptTimeout())
 }
 
-// AddAndRegister adds (or updates) a NAS target and executes generation-guarded registration.
+// AddAndRegister adds (or updates) a lumichera_service target and executes generation-guarded registration.
 // The registration worker runs under manager lifecycle context, NOT caller HTTP ctx,
 // so caller disconnect cannot abort an in-flight POST and leave untracked remote state.
-func (r *RegistrationManager) AddAndRegister(ctx context.Context, name, rawNASURL string) error {
+func (r *RegistrationManager) AddAndRegister(ctx context.Context, name, rawTargetURL string) error {
 	if r.IsStopping() {
 		return ErrManagerStopping
 	}
-	nasURL, err := NormalizeHTTPURL(rawNASURL)
+	targetURL, err := NormalizeHTTPURL(rawTargetURL)
 	if err != nil {
 		return err
 	}
@@ -273,7 +283,7 @@ func (r *RegistrationManager) AddAndRegister(ctx context.Context, name, rawNASUR
 	if err != nil {
 		return err
 	}
-	pending, err := r.buildPendingSnapshot(nasURL, m)
+	pending, err := r.buildPendingSnapshot(targetURL, m)
 	if err != nil {
 		return err
 	}
@@ -283,25 +293,24 @@ func (r *RegistrationManager) AddAndRegister(ctx context.Context, name, rawNASUR
 		if r.IsStopping() {
 			return ErrManagerStopping
 		}
-		idx := findTargetIndexByURL(c.NASTargets, nasURL)
+		idx := findTargetIndexByURL(c.LumicheraServiceTargets, targetURL)
 		if idx < 0 {
 			gen = 1
-			c.NASTargets = append(c.NASTargets, NASTarget{
-				Name:                       strings.TrimSpace(name),
-				URL:                        nasURL,
-				AutoRestore:                true,
-				LegacyConfirmationRequired: false,
-				DesiredState:               DesiredRegistered,
-				CurrentState:               CurrentRegistering,
-				Generation:                 gen,
-				PendingSnapshot:            pending.Clone(),
-				RetryAttempt:               0,
-				NextRetryAt:                "",
-				LastError:                  "",
+			c.LumicheraServiceTargets = append(c.LumicheraServiceTargets, LumicheraServiceTarget{
+				Name:            strings.TrimSpace(name),
+				URL:             targetURL,
+				AutoRestore:     true,
+				DesiredState:    DesiredRegistered,
+				CurrentState:    CurrentRegistering,
+				Generation:      gen,
+				PendingSnapshot: pending.Clone(),
+				RetryAttempt:    0,
+				NextRetryAt:     "",
+				LastError:       "",
 			})
 			return nil
 		}
-		t := &c.NASTargets[idx]
+		t := &c.LumicheraServiceTargets[idx]
 		if strings.TrimSpace(name) != "" {
 			t.Name = strings.TrimSpace(name)
 		}
@@ -312,7 +321,6 @@ func (r *RegistrationManager) AddAndRegister(ctx context.Context, name, rawNASUR
 		t.Generation++
 		gen = t.Generation
 		t.AutoRestore = true
-		t.LegacyConfirmationRequired = false
 		t.DesiredState = DesiredRegistered
 		t.CurrentState = CurrentRegistering
 		t.PendingSnapshot = pending.Clone()
@@ -325,10 +333,10 @@ func (r *RegistrationManager) AddAndRegister(ctx context.Context, name, rawNASUR
 		return err
 	}
 
-	return r.executeAndSchedule(ctx, nasURL, gen, m)
+	return r.executeAndSchedule(ctx, targetURL, gen, m)
 }
 
-// RegisterTarget registers (or restores a legacy target) at index idx.
+// RegisterTarget registers (or re-registers) the target at index idx.
 func (r *RegistrationManager) RegisterTarget(ctx context.Context, idx int) error {
 	if r.IsStopping() {
 		return ErrManagerStopping
@@ -339,11 +347,11 @@ func (r *RegistrationManager) RegisterTarget(ctx context.Context, idx int) error
 	}
 
 	curCfg := r.store.Get()
-	if idx < 0 || idx >= len(curCfg.NASTargets) {
+	if idx < 0 || idx >= len(curCfg.LumicheraServiceTargets) {
 		return ErrTargetNotFound
 	}
-	nasURL := curCfg.NASTargets[idx].URL
-	pending, err := r.buildPendingSnapshot(nasURL, m)
+	targetURL := curCfg.LumicheraServiceTargets[idx].URL
+	pending, err := r.buildPendingSnapshot(targetURL, m)
 	if err != nil {
 		return err
 	}
@@ -353,18 +361,17 @@ func (r *RegistrationManager) RegisterTarget(ctx context.Context, idx int) error
 		if r.IsStopping() {
 			return ErrManagerStopping
 		}
-		curIdx := findTargetIndexByURL(c.NASTargets, nasURL)
+		curIdx := findTargetIndexByURL(c.LumicheraServiceTargets, targetURL)
 		if curIdx < 0 {
 			return ErrTargetNotFound
 		}
-		t := &c.NASTargets[curIdx]
+		t := &c.LumicheraServiceTargets[curIdx]
 		if t.PendingSnapshot != nil && !t.PendingSnapshot.SameBinding(pending) {
 			appendOrphanCandidate(t, t.Generation, t.PendingSnapshot, "superseded before completion")
 		}
 		t.Generation++
 		gen = t.Generation
 		t.AutoRestore = true
-		t.LegacyConfirmationRequired = false
 		t.DesiredState = DesiredRegistered
 		t.CurrentState = CurrentRegistering
 		t.PendingSnapshot = pending.Clone()
@@ -377,7 +384,7 @@ func (r *RegistrationManager) RegisterTarget(ctx context.Context, idx int) error
 		return err
 	}
 
-	return r.executeAndSchedule(ctx, nasURL, gen, m)
+	return r.executeAndSchedule(ctx, targetURL, gen, m)
 }
 
 // UnregisterTarget explicitly unregisters target idx:
@@ -388,15 +395,15 @@ func (r *RegistrationManager) RegisterTarget(ctx context.Context, idx int) error
 //  4. Sends DELETE for active_snapshot AND cleans up all orphan snapshots;
 //  5. Returns nil ONLY when worker exited and ALL active + orphan cleanups succeeded.
 func (r *RegistrationManager) UnregisterTarget(ctx context.Context, idx int) error {
-	var nasURL string
+	var targetURL string
 	var gen int64
 
 	_, err := r.store.Update(func(c *Config) error {
-		if idx < 0 || idx >= len(c.NASTargets) {
+		if idx < 0 || idx >= len(c.LumicheraServiceTargets) {
 			return ErrTargetNotFound
 		}
-		t := &c.NASTargets[idx]
-		nasURL = t.URL
+		t := &c.LumicheraServiceTargets[idx]
+		targetURL = t.URL
 		// Write-ahead persist any in-flight PendingSnapshot into OrphanSnapshots BEFORE cancelling worker!
 		if t.PendingSnapshot != nil {
 			appendOrphanCandidate(t, t.Generation, t.PendingSnapshot, "explicit unregister while registration in flight")
@@ -405,7 +412,6 @@ func (r *RegistrationManager) UnregisterTarget(ctx context.Context, idx int) err
 		t.Generation++
 		gen = t.Generation
 		t.AutoRestore = false
-		t.LegacyConfirmationRequired = false
 		t.DesiredState = DesiredUnregistered
 		t.RetryAttempt = 0
 		t.NextRetryAt = ""
@@ -418,96 +424,77 @@ func (r *RegistrationManager) UnregisterTarget(ctx context.Context, idx int) err
 	}
 
 	// Step 2: Cancel and WAIT for this target's active worker to finish compensation before proceeding!
-	if waitErr := r.waitTargetWorker(ctx, nasURL); waitErr != nil {
+	if waitErr := r.waitTargetWorker(ctx, targetURL); waitErr != nil {
 		unfinErr := fmt.Errorf("注销未完成：等待在途注册 Worker 退出超时（已保留目标与快照）: %w", waitErr)
-		r.recordUnregisterFailure(nasURL, gen, unfinErr)
+		r.recordUnregisterFailure(targetURL, gen, unfinErr)
 		return unfinErr
 	}
 
 	// Step 2b: Acquire per-target mutual exclusion so no concurrent startup orphan recovery
 	// or lingering superseded worker compensation can interleave with explicit unregister.
-	releaseOp, opErr := r.acquireTargetOp(ctx, nasURL)
+	releaseOp, opErr := r.acquireTargetOp(ctx, targetURL)
 	if opErr != nil {
 		unfinErr := fmt.Errorf("注销未完成：等待目标操作互斥锁超时（已保留目标与快照）: %w", opErr)
-		r.recordUnregisterFailure(nasURL, gen, unfinErr)
+		r.recordUnregisterFailure(targetURL, gen, unfinErr)
 		return unfinErr
 	}
 	defer releaseOp()
 
 	// Step 3: Re-read latest snapshots AFTER the worker has completely exited.
 	curCfg := r.store.Get()
-	curIdx := findTargetIndexByURL(curCfg.NASTargets, nasURL)
+	curIdx := findTargetIndexByURL(curCfg.LumicheraServiceTargets, targetURL)
 	if curIdx < 0 {
 		return nil
 	}
-	t := curCfg.NASTargets[curIdx]
+	t := curCfg.LumicheraServiceTargets[curIdx]
 	var snapToDelete *RegistrationSnapshot
 	if t.ActiveSnapshot != nil {
 		snapToDelete = t.ActiveSnapshot.Clone()
-	} else if t.Registered || t.LegacyRegistered {
-		m, mErr := r.ResolveManifest()
-		if mErr != nil {
-			r.recordUnregisterFailure(nasURL, gen, mErr)
-			return mErr
-		}
-		fallbackSnap, fErr := r.buildPendingSnapshot(nasURL, m)
-		if fErr != nil {
-			r.recordUnregisterFailure(nasURL, gen, fErr)
-			return fErr
-		}
-		snapToDelete = fallbackSnap
-		_, _ = r.store.Update(func(c *Config) error {
-			i := findTargetIndexByURL(c.NASTargets, nasURL)
-			if i >= 0 && c.NASTargets[i].Generation == gen && c.NASTargets[i].ActiveSnapshot == nil {
-				c.NASTargets[i].ActiveSnapshot = snapToDelete.Clone()
-			}
-			return nil
-		})
 	}
 
 	// Step 4: Execute DELETE for active_snapshot (if any) AND clean up ALL orphan snapshots.
 	if snapToDelete != nil {
 		attemptCtx, cancel := context.WithTimeout(ctx, r.attemptTimeout())
-		delErr := r.nas.Unregister(attemptCtx, snapToDelete.NASURL, snapToDelete.ToRegisterRequest(""))
+		delErr := r.serviceClient.Unregister(attemptCtx, snapToDelete.LumicheraServiceURL, snapToDelete.ToRegisterRequest(""))
 		cancel()
 		if delErr != nil && !isNotFoundError(delErr) {
-			r.recordUnregisterFailure(nasURL, gen, delErr)
+			r.recordUnregisterFailure(targetURL, gen, delErr)
 			return delErr
 		}
-		r.clearActiveAfterDelete(nasURL, gen)
+		r.clearActiveAfterDelete(targetURL, gen)
 	}
 
-	if orphanErr := r.cleanupOrphansByURLLocked(ctx, nasURL, false); orphanErr != nil {
+	if orphanErr := r.cleanupOrphansByURLLocked(ctx, targetURL, false); orphanErr != nil {
 		return orphanErr
 	}
 
 	// Step 5: Verify no residual snapshots remain before declaring clean unregistered state.
 	verifyCfg := r.store.Get()
-	if vi := findTargetIndexByURL(verifyCfg.NASTargets, nasURL); vi >= 0 {
-		vt := verifyCfg.NASTargets[vi]
+	if vi := findTargetIndexByURL(verifyCfg.LumicheraServiceTargets, targetURL); vi >= 0 {
+		vt := verifyCfg.LumicheraServiceTargets[vi]
 		if vt.ActiveSnapshot != nil || len(vt.OrphanSnapshots) > 0 || vt.PendingSnapshot != nil {
 			remErr := errors.New("注销未完成：仍有未清理的远端快照残留")
-			r.recordUnregisterFailure(nasURL, gen, remErr)
+			r.recordUnregisterFailure(targetURL, gen, remErr)
 			return remErr
 		}
 	}
 
-	r.finalizeUnregisteredIfClean(nasURL, gen)
+	r.finalizeUnregisteredIfClean(targetURL, gen)
 	return nil
 }
 
 // CleanupOrphans attempts compensating DELETE for all non-active persisted orphan snapshots on target idx.
 func (r *RegistrationManager) CleanupOrphans(ctx context.Context, idx int) error {
 	cfg := r.store.Get()
-	if idx < 0 || idx >= len(cfg.NASTargets) {
+	if idx < 0 || idx >= len(cfg.LumicheraServiceTargets) {
 		return ErrTargetNotFound
 	}
-	nasURL := cfg.NASTargets[idx].URL
-	gen := cfg.NASTargets[idx].Generation
-	if err := r.cleanupOrphansByURL(ctx, nasURL, false); err != nil {
+	targetURL := cfg.LumicheraServiceTargets[idx].URL
+	gen := cfg.LumicheraServiceTargets[idx].Generation
+	if err := r.cleanupOrphansByURL(ctx, targetURL, false); err != nil {
 		return err
 	}
-	r.finalizeUnregisteredIfClean(nasURL, gen)
+	r.finalizeUnregisteredIfClean(targetURL, gen)
 	return nil
 }
 
@@ -515,11 +502,11 @@ func (r *RegistrationManager) CleanupOrphans(ctx context.Context, idx int) error
 // (for example, after a panel restart following a timed-out shutdown).
 // For targets with desired_state=registered, any orphan whose binding matches the current active,
 // pending, or desired binding is NOT directly deleted here; instead, reconcileOnce() removes the
-// matching orphan only after confirming the active binding on the NAS.
+// matching orphan only after confirming the active binding on lumichera_service.
 func (r *RegistrationManager) RecoverPendingCleanups(ctx context.Context) error {
 	cfg := r.store.Get()
 	var errs []string
-	for _, t := range cfg.NASTargets {
+	for _, t := range cfg.LumicheraServiceTargets {
 		if len(t.OrphanSnapshots) == 0 {
 			continue
 		}
@@ -535,22 +522,22 @@ func (r *RegistrationManager) RecoverPendingCleanups(ctx context.Context) error 
 	return nil
 }
 
-func (r *RegistrationManager) cleanupOrphansByURL(ctx context.Context, nasURL string, skipSameDesiredBinding bool) error {
-	releaseOp, err := r.acquireTargetOp(ctx, nasURL)
+func (r *RegistrationManager) cleanupOrphansByURL(ctx context.Context, targetURL string, skipSameDesiredBinding bool) error {
+	releaseOp, err := r.acquireTargetOp(ctx, targetURL)
 	if err != nil {
 		return err
 	}
 	defer releaseOp()
-	return r.cleanupOrphansByURLLocked(ctx, nasURL, skipSameDesiredBinding)
+	return r.cleanupOrphansByURLLocked(ctx, targetURL, skipSameDesiredBinding)
 }
 
-func (r *RegistrationManager) cleanupOrphansByURLLocked(ctx context.Context, nasURL string, skipSameDesiredBinding bool) error {
+func (r *RegistrationManager) cleanupOrphansByURLLocked(ctx context.Context, targetURL string, skipSameDesiredBinding bool) error {
 	cfg := r.store.Get()
-	idx := findTargetIndexByURL(cfg.NASTargets, nasURL)
-	if idx < 0 || len(cfg.NASTargets[idx].OrphanSnapshots) == 0 {
+	idx := findTargetIndexByURL(cfg.LumicheraServiceTargets, targetURL)
+	if idx < 0 || len(cfg.LumicheraServiceTargets[idx].OrphanSnapshots) == 0 {
 		return nil
 	}
-	target := cfg.NASTargets[idx]
+	target := cfg.LumicheraServiceTargets[idx]
 	activeSnap := target.ActiveSnapshot.Clone()
 	pendingSnap := target.PendingSnapshot.Clone()
 
@@ -597,11 +584,11 @@ func (r *RegistrationManager) cleanupOrphansByURLLocked(ctx context.Context, nas
 
 	for _, o := range toDelete {
 		attemptCtx, cancel := context.WithTimeout(ctx, r.attemptTimeout())
-		err := r.nas.Unregister(attemptCtx, o.Snapshot.NASURL, o.Snapshot.ToRegisterRequest(""))
+		err := r.serviceClient.Unregister(attemptCtx, o.Snapshot.LumicheraServiceURL, o.Snapshot.ToRegisterRequest(""))
 		cancel()
 		if err != nil && !isNotFoundError(err) {
 			cp := o.Clone()
-			cp.LastError = formatNASError(err)
+			cp.LastError = formatLumicheraServiceError(err)
 			remaining = append(remaining, cp)
 			if firstErr == nil {
 				firstErr = err
@@ -610,11 +597,11 @@ func (r *RegistrationManager) cleanupOrphansByURLLocked(ctx context.Context, nas
 	}
 
 	_, _ = r.store.Update(func(c *Config) error {
-		i := findTargetIndexByURL(c.NASTargets, nasURL)
+		i := findTargetIndexByURL(c.LumicheraServiceTargets, targetURL)
 		if i < 0 {
 			return nil
 		}
-		t := &c.NASTargets[i]
+		t := &c.LumicheraServiceTargets[i]
 		// Only remove orphans we actually attempted/deleted or verified already active;
 		// preserve deferred same-binding orphans and any newer orphans appended concurrently.
 		var kept []OrphanSnapshot
@@ -646,7 +633,7 @@ func (r *RegistrationManager) cleanupOrphansByURLLocked(ctx context.Context, nas
 		if len(remaining) > 0 {
 			t.CurrentState = CurrentUnknown
 			t.LastError = fmt.Sprintf("残留远端快照清理未完成（剩余 %d 项）: %s", len(remaining), remaining[0].LastError)
-		} else if len(kept) == 0 && t.ActiveSnapshot == nil && t.PendingSnapshot == nil && !t.Registered && !t.LegacyRegistered {
+		} else if len(kept) == 0 && t.ActiveSnapshot == nil && t.PendingSnapshot == nil {
 			t.CurrentState = CurrentUnregistered
 			t.LastError = ""
 		} else if len(kept) > 0 && t.ActiveSnapshot == nil && t.CurrentState == CurrentUnregistered {
@@ -657,43 +644,43 @@ func (r *RegistrationManager) cleanupOrphansByURLLocked(ctx context.Context, nas
 	return firstErr
 }
 
-// DeleteTarget removes a NAS target.
-// Unless force=true, targets with active_snapshot / pending_snapshot / registered / legacy_registered / orphan_snapshots
+// DeleteTarget removes a lumichera_service target.
+// Unless force=true, targets with active_snapshot / pending_snapshot / orphan_snapshots
 // MUST unregister cleanly first; if unregister fails, the target and snapshots are RETAINED.
 func (r *RegistrationManager) DeleteTarget(ctx context.Context, idx int, force bool) error {
 	cfg := r.store.Get()
-	if idx < 0 || idx >= len(cfg.NASTargets) {
+	if idx < 0 || idx >= len(cfg.LumicheraServiceTargets) {
 		return ErrTargetNotFound
 	}
-	target := cfg.NASTargets[idx]
-	nasURL := target.URL
+	target := cfg.LumicheraServiceTargets[idx]
+	targetURL := target.URL
 
-	needsUnreg := target.ActiveSnapshot != nil || target.PendingSnapshot != nil || target.Registered || target.LegacyRegistered || len(target.OrphanSnapshots) > 0
+	needsUnreg := target.ActiveSnapshot != nil || target.PendingSnapshot != nil || len(target.OrphanSnapshots) > 0
 	if needsUnreg && !force {
 		if err := r.UnregisterTarget(ctx, idx); err != nil {
 			return fmt.Errorf("%w: %v", ErrUnregisterBeforeDel, err)
 		}
 	}
 
-	_ = r.waitTargetWorker(ctx, nasURL)
+	_ = r.waitTargetWorker(ctx, targetURL)
 
 	_, err := r.store.Update(func(c *Config) error {
-		curIdx := findTargetIndexByURL(c.NASTargets, nasURL)
+		curIdx := findTargetIndexByURL(c.LumicheraServiceTargets, targetURL)
 		if curIdx < 0 {
 			return nil
 		}
-		t := c.NASTargets[curIdx]
-		if !force && (t.ActiveSnapshot != nil || t.PendingSnapshot != nil || t.Registered || t.LegacyRegistered || len(t.OrphanSnapshots) > 0) {
+		t := c.LumicheraServiceTargets[curIdx]
+		if !force && (t.ActiveSnapshot != nil || t.PendingSnapshot != nil || len(t.OrphanSnapshots) > 0) {
 			return ErrUnregisterBeforeDel
 		}
-		c.NASTargets = append(c.NASTargets[:curIdx], c.NASTargets[curIdx+1:]...)
+		c.LumicheraServiceTargets = append(c.LumicheraServiceTargets[:curIdx], c.LumicheraServiceTargets[curIdx+1:]...)
 		return nil
 	})
 	return err
 }
 
 // MarkPendingConfigChange increments generation and records pending snapshots for confirmed
-// auto_restore targets WITHOUT sending any NAS POST/DELETE requests.
+// auto_restore targets WITHOUT sending any lumichera_service POST/DELETE requests.
 func (r *RegistrationManager) MarkPendingConfigChange() {
 	if r.IsStopping() {
 		return
@@ -702,14 +689,14 @@ func (r *RegistrationManager) MarkPendingConfigChange() {
 	cfg := r.store.Get()
 	now := time.Now().Format(time.RFC3339)
 
-	for _, t := range cfg.NASTargets {
-		if !t.AutoRestore || t.LegacyConfirmationRequired || t.DesiredState != DesiredRegistered {
+	for _, t := range cfg.LumicheraServiceTargets {
+		if !t.AutoRestore || t.DesiredState != DesiredRegistered {
 			continue
 		}
-		nasURL := t.URL
+		targetURL := t.URL
 		var pending *RegistrationSnapshot
 		if mErr == nil {
-			if p, pErr := r.buildPendingSnapshot(nasURL, m); pErr == nil {
+			if p, pErr := r.buildPendingSnapshot(targetURL, m); pErr == nil {
 				pending = p
 			}
 		}
@@ -719,16 +706,16 @@ func (r *RegistrationManager) MarkPendingConfigChange() {
 			r.mu.Unlock()
 			return
 		}
-		r.cancelWorkerLocked(targetKey(nasURL))
+		r.cancelWorkerLocked(targetKey(targetURL))
 		r.mu.Unlock()
 
 		_, _ = r.store.Update(func(c *Config) error {
-			i := findTargetIndexByURL(c.NASTargets, nasURL)
+			i := findTargetIndexByURL(c.LumicheraServiceTargets, targetURL)
 			if i < 0 {
 				return nil
 			}
-			cur := &c.NASTargets[i]
-			if !cur.AutoRestore || cur.LegacyConfirmationRequired || cur.DesiredState != DesiredRegistered {
+			cur := &c.LumicheraServiceTargets[i]
+			if !cur.AutoRestore || cur.DesiredState != DesiredRegistered {
 				return nil
 			}
 			cur.Generation++
@@ -762,11 +749,11 @@ func (r *RegistrationManager) OnConfigOrManifestChanged() {
 		return
 	}
 	cfg := r.store.Get()
-	for _, t := range cfg.NASTargets {
+	for _, t := range cfg.LumicheraServiceTargets {
 		if r.IsStopping() {
 			return
 		}
-		if !t.AutoRestore || t.LegacyConfirmationRequired || t.DesiredState != DesiredRegistered {
+		if !t.AutoRestore || t.DesiredState != DesiredRegistered {
 			continue
 		}
 		pending, pErr := r.buildPendingSnapshot(t.URL, m)
@@ -781,17 +768,17 @@ func (r *RegistrationManager) OnConfigOrManifestChanged() {
 			continue
 		}
 		var gen int64
-		nasURL := t.URL
+		targetURL := t.URL
 		_, uErr := r.store.Update(func(c *Config) error {
 			if r.IsStopping() {
 				return ErrManagerStopping
 			}
-			i := findTargetIndexByURL(c.NASTargets, nasURL)
+			i := findTargetIndexByURL(c.LumicheraServiceTargets, targetURL)
 			if i < 0 {
 				return nil
 			}
-			cur := &c.NASTargets[i]
-			if !cur.AutoRestore || cur.LegacyConfirmationRequired || cur.DesiredState != DesiredRegistered {
+			cur := &c.LumicheraServiceTargets[i]
+			if !cur.AutoRestore || cur.DesiredState != DesiredRegistered {
 				return nil
 			}
 			if cur.PendingSnapshot != nil && !cur.PendingSnapshot.SameBinding(pending) {
@@ -807,12 +794,12 @@ func (r *RegistrationManager) OnConfigOrManifestChanged() {
 			return nil
 		})
 		if uErr == nil && gen > 0 {
-			_ = r.launchWorker(nasURL, gen, m)
+			_ = r.launchWorker(targetURL, gen, m)
 		}
 	}
 }
 
-// OnServiceStarted reconciles ONLY confirmed auto_restore targets (never legacy unconfirmed targets),
+// OnServiceStarted reconciles auto_restore targets with desired_state=registered,
 // and cleans up any persisted orphan snapshots from prior incomplete shutdowns.
 func (r *RegistrationManager) OnServiceStarted() {
 	if r.IsStopping() {
@@ -820,9 +807,9 @@ func (r *RegistrationManager) OnServiceStarted() {
 	}
 	// Trigger best-effort recovery of any persisted orphan snapshots on unregistered targets too.
 	cfg := r.store.Get()
-	for _, t := range cfg.NASTargets {
+	for _, t := range cfg.LumicheraServiceTargets {
 		if t.DesiredState == DesiredUnregistered && len(t.OrphanSnapshots) > 0 && !r.IsStopping() {
-			nasURL := t.URL
+			targetURL := t.URL
 			gen := t.Generation
 			r.mu.Lock()
 			if r.isStoppingLocked() {
@@ -833,8 +820,8 @@ func (r *RegistrationManager) OnServiceStarted() {
 			r.mu.Unlock()
 			go func() {
 				defer r.wg.Done()
-				if err := r.cleanupOrphansByURL(r.lifeCtx, nasURL, true); err == nil {
-					r.finalizeUnregisteredIfClean(nasURL, gen)
+				if err := r.cleanupOrphansByURL(r.lifeCtx, targetURL, true); err == nil {
+					r.finalizeUnregisteredIfClean(targetURL, gen)
 				}
 			}()
 		}
@@ -870,8 +857,8 @@ func (r *RegistrationManager) UnregisterAllBeforeStop(parentCtx context.Context)
 	// Even if unified timeout fires before worker compensation completes, the snapshot is safely on disk
 	// so panel restart can recover and finish unregistration.
 	_, _ = r.store.Update(func(c *Config) error {
-		for i := range c.NASTargets {
-			t := &c.NASTargets[i]
+		for i := range c.LumicheraServiceTargets {
+			t := &c.LumicheraServiceTargets[i]
 			if t.PendingSnapshot != nil {
 				appendOrphanCandidate(t, t.Generation, t.PendingSnapshot, "shutdown while registration in flight")
 				t.PendingSnapshot = nil
@@ -903,34 +890,34 @@ func (r *RegistrationManager) UnregisterAllBeforeStop(parentCtx context.Context)
 	// Step 3: Re-read config AFTER workers exit (or timeout) to capture all active and orphan snapshots!
 	cfg := r.store.Get()
 	type item struct {
-		nasURL  string
+		targetURL  string
 		gen     int64
 		snap    *RegistrationSnapshot
 		orphans []OrphanSnapshot
 	}
 	var pending []item
-	for _, t := range cfg.NASTargets {
+	for _, t := range cfg.LumicheraServiceTargets {
 		if t.ActiveSnapshot == nil && len(t.OrphanSnapshots) == 0 {
 			continue
 		}
 		var gen int64
-		nasURL := t.URL
+		targetURL := t.URL
 		snap := t.ActiveSnapshot.Clone()
 		orphans := t.Clone().OrphanSnapshots
 		_, _ = r.store.Update(func(c *Config) error {
-			i := findTargetIndexByURL(c.NASTargets, nasURL)
+			i := findTargetIndexByURL(c.LumicheraServiceTargets, targetURL)
 			if i < 0 {
 				return nil
 			}
-			c.NASTargets[i].Generation++
-			gen = c.NASTargets[i].Generation
-			c.NASTargets[i].CurrentState = CurrentUnregistering
-			c.NASTargets[i].RetryAttempt = 0
-			c.NASTargets[i].NextRetryAt = ""
+			c.LumicheraServiceTargets[i].Generation++
+			gen = c.LumicheraServiceTargets[i].Generation
+			c.LumicheraServiceTargets[i].CurrentState = CurrentUnregistering
+			c.LumicheraServiceTargets[i].RetryAttempt = 0
+			c.LumicheraServiceTargets[i].NextRetryAt = ""
 			return nil
 		})
 		if gen > 0 {
-			pending = append(pending, item{nasURL: nasURL, gen: gen, snap: snap, orphans: orphans})
+			pending = append(pending, item{targetURL: targetURL, gen: gen, snap: snap, orphans: orphans})
 		}
 	}
 
@@ -947,36 +934,36 @@ func (r *RegistrationManager) UnregisterAllBeforeStop(parentCtx context.Context)
 		wg.Add(1)
 		go func(it item) {
 			defer wg.Done()
-			releaseOp, opErr := r.acquireTargetOp(ctx, it.nasURL)
+			releaseOp, opErr := r.acquireTargetOp(ctx, it.targetURL)
 			if opErr != nil {
-				r.recordUnregisterFailure(it.nasURL, it.gen, opErr)
+				r.recordUnregisterFailure(it.targetURL, it.gen, opErr)
 				errMu.Lock()
-				errs = append(errs, fmt.Sprintf("%s: %v", it.nasURL, opErr))
+				errs = append(errs, fmt.Sprintf("%s: %v", it.targetURL, opErr))
 				errMu.Unlock()
 				return
 			}
 			defer releaseOp()
 
 			if it.snap != nil {
-				err := r.nas.Unregister(ctx, it.snap.NASURL, it.snap.ToRegisterRequest(""))
+				err := r.serviceClient.Unregister(ctx, it.snap.LumicheraServiceURL, it.snap.ToRegisterRequest(""))
 				if err != nil && !isNotFoundError(err) {
-					r.recordUnregisterFailure(it.nasURL, it.gen, err)
+					r.recordUnregisterFailure(it.targetURL, it.gen, err)
 					errMu.Lock()
-					errs = append(errs, fmt.Sprintf("%s: %v", it.nasURL, err))
+					errs = append(errs, fmt.Sprintf("%s: %v", it.targetURL, err))
 					errMu.Unlock()
 					return
 				}
-				r.clearActiveAfterDelete(it.nasURL, it.gen)
+				r.clearActiveAfterDelete(it.targetURL, it.gen)
 			}
 			if len(it.orphans) > 0 {
-				if oErr := r.cleanupOrphansByURLLocked(ctx, it.nasURL, false); oErr != nil {
+				if oErr := r.cleanupOrphansByURLLocked(ctx, it.targetURL, false); oErr != nil {
 					errMu.Lock()
-					errs = append(errs, fmt.Sprintf("%s(orphans): %v", it.nasURL, oErr))
+					errs = append(errs, fmt.Sprintf("%s(orphans): %v", it.targetURL, oErr))
 					errMu.Unlock()
 					return
 				}
 			}
-			r.finalizeUnregisteredIfClean(it.nasURL, it.gen)
+			r.finalizeUnregisteredIfClean(it.targetURL, it.gen)
 		}(it)
 	}
 	wg.Wait()
@@ -990,9 +977,9 @@ func (r *RegistrationManager) UnregisterAllBeforeStop(parentCtx context.Context)
 // executeAndSchedule spawns the worker under manager lifecycle context (NOT callerCtx)
 // and waits for the first attempt's result or callerCtx cancellation.
 // If callerCtx cancels, the worker continues running to completion/compensation so no remote registration leaks.
-func (r *RegistrationManager) executeAndSchedule(callerCtx context.Context, nasURL string, gen int64, m *Manifest) error {
+func (r *RegistrationManager) executeAndSchedule(callerCtx context.Context, targetURL string, gen int64, m *Manifest) error {
 	firstDone := make(chan error, 1)
-	if err := r.startWorker(nasURL, gen, m, firstDone); err != nil {
+	if err := r.startWorker(targetURL, gen, m, firstDone); err != nil {
 		return err
 	}
 	select {
@@ -1003,12 +990,12 @@ func (r *RegistrationManager) executeAndSchedule(callerCtx context.Context, nasU
 	}
 }
 
-func (r *RegistrationManager) launchWorker(nasURL string, gen int64, m *Manifest) error {
-	return r.startWorker(nasURL, gen, m, nil)
+func (r *RegistrationManager) launchWorker(targetURL string, gen int64, m *Manifest) error {
+	return r.startWorker(targetURL, gen, m, nil)
 }
 
-func (r *RegistrationManager) startWorker(nasURL string, gen int64, m *Manifest, firstDone chan<- error) error {
-	key := targetKey(nasURL)
+func (r *RegistrationManager) startWorker(targetURL string, gen int64, m *Manifest, firstDone chan<- error) error {
+	key := targetKey(targetURL)
 
 	r.mu.Lock()
 	if r.isStoppingLocked() {
@@ -1027,12 +1014,12 @@ func (r *RegistrationManager) startWorker(nasURL string, gen int64, m *Manifest,
 		defer close(done)
 		defer r.cleanupWorker(key, gen)
 
-		err, retryable := r.reconcileOnce(workerCtx, nasURL, gen, m)
+		err, retryable := r.reconcileOnce(workerCtx, targetURL, gen, m)
 		if firstDone != nil {
 			firstDone <- err
 		}
-		if err != nil && retryable && r.isCurrentGeneration(nasURL, gen) && !r.IsStopping() {
-			r.retryLoop(workerCtx, nasURL, gen, m)
+		if err != nil && retryable && r.isCurrentGeneration(targetURL, gen) && !r.IsStopping() {
+			r.retryLoop(workerCtx, targetURL, gen, m)
 		}
 	}()
 	return nil
@@ -1047,31 +1034,31 @@ func (r *RegistrationManager) cleanupWorker(key string, gen int64) {
 	r.mu.Unlock()
 }
 
-func (r *RegistrationManager) hasActiveWorker(nasURL string, gen int64) bool {
-	key := targetKey(nasURL)
+func (r *RegistrationManager) hasActiveWorker(targetURL string, gen int64) bool {
+	key := targetKey(targetURL)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	w, ok := r.workers[key]
 	return ok && w.gen == gen
 }
 
-func (r *RegistrationManager) retryLoop(ctx context.Context, nasURL string, gen int64, m *Manifest) {
+func (r *RegistrationManager) retryLoop(ctx context.Context, targetURL string, gen int64, m *Manifest) {
 	maxRetries := r.MaxRetries
 	if maxRetries <= 0 {
 		maxRetries = defaultMaxRetries
 	}
 	for {
-		attempt := r.currentRetryAttempt(nasURL, gen)
+		attempt := r.currentRetryAttempt(targetURL, gen)
 		if attempt < 0 || attempt >= maxRetries {
 			// Retries exhausted: if pending snapshot had an unknown remote outcome, ensure it is
 			// persisted as an orphan candidate rather than claiming clean unregistered state.
-			r.persistPendingAsOrphanOnExhaustion(nasURL, gen)
+			r.persistPendingAsOrphanOnExhaustion(targetURL, gen)
 			return
 		}
 		delay := r.computeBackoff(attempt)
 		nextAt := time.Now().Add(delay).Format(time.RFC3339)
 
-		stillCurrent := r.updateTargetForGeneration(nasURL, gen, func(t *NASTarget) {
+		stillCurrent := r.updateTargetForGeneration(targetURL, gen, func(t *LumicheraServiceTarget) {
 			t.CurrentState = CurrentRetryWait
 			t.RetryAttempt = attempt + 1
 			t.NextRetryAt = nextAt
@@ -1088,23 +1075,23 @@ func (r *RegistrationManager) retryLoop(ctx context.Context, nasURL string, gen 
 		case <-timer.C:
 		}
 
-		if !r.isCurrentGeneration(nasURL, gen) || r.IsStopping() {
+		if !r.isCurrentGeneration(targetURL, gen) || r.IsStopping() {
 			return
 		}
-		err, retryable := r.reconcileOnce(ctx, nasURL, gen, m)
+		err, retryable := r.reconcileOnce(ctx, targetURL, gen, m)
 		if err == nil || !retryable {
 			return
 		}
 	}
 }
 
-func (r *RegistrationManager) persistPendingAsOrphanOnExhaustion(nasURL string, gen int64) {
+func (r *RegistrationManager) persistPendingAsOrphanOnExhaustion(targetURL string, gen int64) {
 	_, _ = r.store.Update(func(c *Config) error {
-		idx := findTargetIndexByURL(c.NASTargets, nasURL)
-		if idx < 0 || c.NASTargets[idx].Generation != gen {
+		idx := findTargetIndexByURL(c.LumicheraServiceTargets, targetURL)
+		if idx < 0 || c.LumicheraServiceTargets[idx].Generation != gen {
 			return nil
 		}
-		t := &c.NASTargets[idx]
+		t := &c.LumicheraServiceTargets[idx]
 		if t.PendingSnapshot != nil && t.CurrentState != CurrentRegistered {
 			appendOrphanCandidate(t, gen, t.PendingSnapshot, "retries exhausted with unknown remote outcome")
 			t.CurrentState = CurrentUnknown
@@ -1116,7 +1103,7 @@ func (r *RegistrationManager) persistPendingAsOrphanOnExhaustion(nasURL string, 
 
 // isLocalPreFlightError returns true only when Register failed locally before dispatching HTTP.
 func isLocalPreFlightError(err error) bool {
-	return errors.Is(err, ErrInvalidNASURL) ||
+	return errors.Is(err, ErrInvalidLumicheraServiceURL) ||
 		errors.Is(err, ErrInvalidAppID) ||
 		errors.Is(err, ErrInvalidAppName) ||
 		errors.Is(err, ErrServiceURLReq) ||
@@ -1126,7 +1113,7 @@ func isLocalPreFlightError(err error) bool {
 		errors.Is(err, ErrProtoRequired)
 }
 
-// isUnknownRemoteOutcome reports errors where the NAS may have applied POST even though
+// isUnknownRemoteOutcome reports errors where lumichera_service may have applied POST even though
 // the client did not receive a clean 2xx response.
 func isUnknownRemoteOutcome(err error) bool {
 	if err == nil || isLocalPreFlightError(err) {
@@ -1135,12 +1122,12 @@ func isUnknownRemoteOutcome(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
-	var nasErr *NASError
-	if errors.As(err, &nasErr) {
-		if nasErr.Network {
+	var svcErr *LumicheraServiceError
+	if errors.As(err, &svcErr) {
+		if svcErr.Network {
 			return true
 		}
-		switch nasErr.StatusCode {
+		switch svcErr.StatusCode {
 		case http.StatusRequestTimeout, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 			return true
 		}
@@ -1156,10 +1143,10 @@ func isUnknownRemoteOutcome(err error) bool {
 //  3. If generation changed after POST dispatch -> ALWAYS compensates with DELETE(pending) and clears/updates orphan;
 //  4. If generation unchanged and POST returned unknown remote outcome -> keeps CurrentUnknown + orphan candidate
 //     (never falsely marks unregistered) while retrying or waiting for operator cleanup.
-func (r *RegistrationManager) reconcileOnce(ctx context.Context, nasURL string, gen int64, m *Manifest) (error, bool) {
-	releaseOp, opErr := r.acquireTargetOp(ctx, nasURL)
+func (r *RegistrationManager) reconcileOnce(ctx context.Context, targetURL string, gen int64, m *Manifest) (error, bool) {
+	releaseOp, opErr := r.acquireTargetOp(ctx, targetURL)
 	if opErr != nil {
-		if !r.isCurrentGeneration(nasURL, gen) {
+		if !r.isCurrentGeneration(targetURL, gen) {
 			return ErrRegistrationCanceled, false
 		}
 		return opErr, false
@@ -1167,11 +1154,11 @@ func (r *RegistrationManager) reconcileOnce(ctx context.Context, nasURL string, 
 	defer releaseOp()
 
 	cfg := r.store.Get()
-	idx := findTargetIndexByURL(cfg.NASTargets, nasURL)
+	idx := findTargetIndexByURL(cfg.LumicheraServiceTargets, targetURL)
 	if idx < 0 {
 		return ErrRegistrationCanceled, false
 	}
-	t := cfg.NASTargets[idx]
+	t := cfg.LumicheraServiceTargets[idx]
 	if t.Generation != gen || t.DesiredState != DesiredRegistered {
 		return ErrRegistrationCanceled, false
 	}
@@ -1187,48 +1174,47 @@ func (r *RegistrationManager) reconcileOnce(ctx context.Context, nasURL string, 
 			if o.Snapshot == nil || o.Snapshot.SameBinding(pending) {
 				continue
 			}
-			if !r.isCurrentGeneration(nasURL, gen) {
+			if !r.isCurrentGeneration(targetURL, gen) {
 				return ErrRegistrationCanceled, false
 			}
 			delCtx, cancelDel := context.WithTimeout(ctx, r.attemptTimeout())
-			oErr := r.nas.Unregister(delCtx, o.Snapshot.NASURL, o.Snapshot.ToRegisterRequest(""))
+			oErr := r.serviceClient.Unregister(delCtx, o.Snapshot.LumicheraServiceURL, o.Snapshot.ToRegisterRequest(""))
 			cancelDel()
 			if oErr != nil && !isNotFoundError(oErr) {
 				retryable, _ := ClassifyRetry(oErr)
-				r.updateTargetForGeneration(nasURL, gen, func(cur *NASTarget) {
+				r.updateTargetForGeneration(targetURL, gen, func(cur *LumicheraServiceTarget) {
 					cur.LastSync = time.Now().Format(time.RFC3339)
-					cur.LastError = "orphan snapshot cleanup failed before register: " + formatNASError(oErr)
+					cur.LastError = "orphan snapshot cleanup failed before register: " + formatLumicheraServiceError(oErr)
 					cur.CurrentState = CurrentUnknown
 				})
 				return oErr, retryable
 			}
-			r.removeOrphanBinding(nasURL, o.Snapshot)
+			r.removeOrphanBinding(targetURL, o.Snapshot)
 		}
 	}
 
 	// Step 1b: If there is an existing active_snapshot with different binding, DELETE old first.
 	if active != nil && !active.SameBinding(pending) {
-		if !r.updateTargetForGeneration(nasURL, gen, func(cur *NASTarget) {
+		if !r.updateTargetForGeneration(targetURL, gen, func(cur *LumicheraServiceTarget) {
 			cur.CurrentState = CurrentUnregistering
 			cur.NextRetryAt = ""
 		}) {
 			return ErrRegistrationCanceled, false
 		}
 		delCtx, cancelDel := context.WithTimeout(ctx, r.attemptTimeout())
-		delErr := r.nas.Unregister(delCtx, active.NASURL, active.ToRegisterRequest(""))
+		delErr := r.serviceClient.Unregister(delCtx, active.LumicheraServiceURL, active.ToRegisterRequest(""))
 		cancelDel()
 		if delErr != nil && !isNotFoundError(delErr) {
 			retryable, _ := ClassifyRetry(delErr)
-			r.updateTargetForGeneration(nasURL, gen, func(cur *NASTarget) {
+			r.updateTargetForGeneration(targetURL, gen, func(cur *LumicheraServiceTarget) {
 				cur.LastSync = time.Now().Format(time.RFC3339)
-				cur.LastError = "old snapshot unregister failed: " + formatNASError(delErr)
+				cur.LastError = "old snapshot unregister failed: " + formatLumicheraServiceError(delErr)
 				cur.CurrentState = CurrentUnknown
 			})
 			return delErr, retryable
 		}
-		if !r.updateTargetForGeneration(nasURL, gen, func(cur *NASTarget) {
+		if !r.updateTargetForGeneration(targetURL, gen, func(cur *LumicheraServiceTarget) {
 			cur.ActiveSnapshot = nil
-			cur.Registered = false
 			cur.CurrentState = CurrentRegistering
 			cur.LastSync = time.Now().Format(time.RFC3339)
 		}) {
@@ -1239,7 +1225,7 @@ func (r *RegistrationManager) reconcileOnce(ctx context.Context, nasURL string, 
 	// Step 2: Check local model health; if model is failed, stop blind retry loop.
 	if failed, reason := r.manager.IsModelFailed(); failed {
 		err := fmt.Errorf("%w: %s", ErrModelHealthFailed, reason)
-		r.updateTargetForGeneration(nasURL, gen, func(cur *NASTarget) {
+		r.updateTargetForGeneration(targetURL, gen, func(cur *LumicheraServiceTarget) {
 			cur.LastSync = time.Now().Format(time.RFC3339)
 			cur.LastError = err.Error()
 			cur.CurrentState = CurrentUnknown
@@ -1249,7 +1235,7 @@ func (r *RegistrationManager) reconcileOnce(ctx context.Context, nasURL string, 
 	}
 
 	// Step 3: Send POST with frozen pending_snapshot + manifest icon under workerCtx.
-	if !r.updateTargetForGeneration(nasURL, gen, func(cur *NASTarget) {
+	if !r.updateTargetForGeneration(targetURL, gen, func(cur *LumicheraServiceTarget) {
 		cur.CurrentState = CurrentRegistering
 		cur.NextRetryAt = ""
 	}) {
@@ -1257,16 +1243,16 @@ func (r *RegistrationManager) reconcileOnce(ctx context.Context, nasURL string, 
 	}
 
 	regCtx, cancelReg := context.WithTimeout(ctx, r.attemptTimeout())
-	regErr := r.nas.Register(regCtx, pending.NASURL, pending.ToRegisterRequest(m.IconDataURL))
+	regErr := r.serviceClient.Register(regCtx, pending.LumicheraServiceURL, pending.ToRegisterRequest(m.IconDataURL))
 	cancelReg()
 
 	// Generation check BEFORE applying result:
 	// Once POST was dispatched, if generation became obsolete—whether POST returned success,
 	// cancel, timeout, connection reset, or other unknown error—NEVER overwrite newer generation's
 	// local state AND ALWAYS run compensating DELETE with the frozen pending snapshot!
-	if !r.isCurrentGeneration(nasURL, gen) {
+	if !r.isCurrentGeneration(targetURL, gen) {
 		if regErr == nil || !isLocalPreFlightError(regErr) {
-			r.compensateStalePost(nasURL, gen, pending)
+			r.compensateStalePost(targetURL, gen, pending)
 		}
 		return ErrRegistrationCanceled, false
 	}
@@ -1275,13 +1261,13 @@ func (r *RegistrationManager) reconcileOnce(ctx context.Context, nasURL string, 
 	if regErr != nil {
 		retryable, _ := ClassifyRetry(regErr)
 		unknownRemote := isUnknownRemoteOutcome(regErr)
-		r.updateTargetForGeneration(nasURL, gen, func(cur *NASTarget) {
+		r.updateTargetForGeneration(targetURL, gen, func(cur *LumicheraServiceTarget) {
 			cur.LastSync = now
-			cur.LastError = formatNASError(regErr)
+			cur.LastError = formatLumicheraServiceError(regErr)
 			if unknownRemote {
 				// Unknown remote outcome while generation unchanged:
 				// NEVER falsely declare unregistered; track as orphan candidate until a retry confirms success or cleanup succeeds!
-				appendOrphanCandidate(cur, gen, pending, "remote POST outcome unknown: "+formatNASError(regErr))
+				appendOrphanCandidate(cur, gen, pending, "remote POST outcome unknown: "+formatLumicheraServiceError(regErr))
 				cur.CurrentState = CurrentUnknown
 			} else if cur.ActiveSnapshot != nil || len(cur.OrphanSnapshots) > 0 {
 				cur.CurrentState = CurrentUnknown
@@ -1295,12 +1281,9 @@ func (r *RegistrationManager) reconcileOnce(ctx context.Context, nasURL string, 
 		return regErr, retryable
 	}
 
-	applied := r.updateTargetForGeneration(nasURL, gen, func(cur *NASTarget) {
+	applied := r.updateTargetForGeneration(targetURL, gen, func(cur *LumicheraServiceTarget) {
 		cur.ActiveSnapshot = pending.Clone()
 		cur.PendingSnapshot = nil
-		cur.Registered = true
-		cur.LegacyRegistered = false
-		cur.LegacyConfirmationRequired = false
 		cur.CurrentState = CurrentRegistered
 		cur.AppliedGeneration = gen
 		cur.RetryAttempt = 0
@@ -1311,7 +1294,7 @@ func (r *RegistrationManager) reconcileOnce(ctx context.Context, nasURL string, 
 		removeOrphanBindingFromTarget(cur, pending)
 	})
 	if !applied {
-		r.compensateStalePost(nasURL, gen, pending)
+		r.compensateStalePost(targetURL, gen, pending)
 		return ErrRegistrationCanceled, false
 	}
 	return nil, false
@@ -1320,29 +1303,29 @@ func (r *RegistrationManager) reconcileOnce(ctx context.Context, nasURL string, 
 // compensateStalePost sends compensating DELETE for a stale generation's frozen snapshot.
 // If DELETE succeeds (2xx or 404), removes any WAL orphan entry for this snapshot.
 // If DELETE fails, persists/updates the snapshot in OrphanSnapshots and refuses clean unregistered state.
-func (r *RegistrationManager) compensateStalePost(nasURL string, staleGen int64, staleSnap *RegistrationSnapshot) {
+func (r *RegistrationManager) compensateStalePost(targetURL string, staleGen int64, staleSnap *RegistrationSnapshot) {
 	if staleSnap == nil {
 		return
 	}
 	cfg := r.store.Get()
-	if idx := findTargetIndexByURL(cfg.NASTargets, nasURL); idx >= 0 {
-		if curActive := cfg.NASTargets[idx].ActiveSnapshot; curActive != nil && curActive.SameBinding(staleSnap) {
-			r.removeOrphanBinding(nasURL, staleSnap)
+	if idx := findTargetIndexByURL(cfg.LumicheraServiceTargets, targetURL); idx >= 0 {
+		if curActive := cfg.LumicheraServiceTargets[idx].ActiveSnapshot; curActive != nil && curActive.SameBinding(staleSnap) {
+			r.removeOrphanBinding(targetURL, staleSnap)
 			return
 		}
 	}
 
 	compCtx, cancel := r.compensationContext()
 	defer cancel()
-	compErr := r.nas.Unregister(compCtx, staleSnap.NASURL, staleSnap.ToRegisterRequest(""))
+	compErr := r.serviceClient.Unregister(compCtx, staleSnap.LumicheraServiceURL, staleSnap.ToRegisterRequest(""))
 	if compErr == nil || isNotFoundError(compErr) {
 		// Compensating DELETE succeeded: clear any write-ahead orphan entry for this binding!
-		r.removeOrphanBinding(nasURL, staleSnap)
+		r.removeOrphanBinding(targetURL, staleSnap)
 		return
 	}
 
 	now := time.Now().Format(time.RFC3339)
-	errText := formatNASError(compErr)
+	errText := formatLumicheraServiceError(compErr)
 	orphan := OrphanSnapshot{
 		Generation: staleGen,
 		Snapshot:   staleSnap.Clone(),
@@ -1350,10 +1333,10 @@ func (r *RegistrationManager) compensateStalePost(nasURL string, staleGen int64,
 		RecordedAt: now,
 	}
 	_, _ = r.store.Update(func(c *Config) error {
-		i := findTargetIndexByURL(c.NASTargets, nasURL)
+		i := findTargetIndexByURL(c.LumicheraServiceTargets, targetURL)
 		if i < 0 {
-			c.NASTargets = append(c.NASTargets, NASTarget{
-				URL:             nasURL,
+			c.LumicheraServiceTargets = append(c.LumicheraServiceTargets, LumicheraServiceTarget{
+				URL:             targetURL,
 				AutoRestore:     false,
 				DesiredState:    DesiredUnregistered,
 				CurrentState:    CurrentUnknown,
@@ -1364,7 +1347,7 @@ func (r *RegistrationManager) compensateStalePost(nasURL string, staleGen int64,
 			})
 			return nil
 		}
-		t := &c.NASTargets[i]
+		t := &c.LumicheraServiceTargets[i]
 		upsertOrphanSnapshot(t, orphan)
 		if t.CurrentState == CurrentUnregistered {
 			t.CurrentState = CurrentUnknown
@@ -1375,7 +1358,7 @@ func (r *RegistrationManager) compensateStalePost(nasURL string, staleGen int64,
 	})
 }
 
-func appendOrphanCandidate(t *NASTarget, gen int64, snap *RegistrationSnapshot, reason string) {
+func appendOrphanCandidate(t *LumicheraServiceTarget, gen int64, snap *RegistrationSnapshot, reason string) {
 	if snap == nil {
 		return
 	}
@@ -1387,7 +1370,7 @@ func appendOrphanCandidate(t *NASTarget, gen int64, snap *RegistrationSnapshot, 
 	})
 }
 
-func upsertOrphanSnapshot(t *NASTarget, orphan OrphanSnapshot) {
+func upsertOrphanSnapshot(t *LumicheraServiceTarget, orphan OrphanSnapshot) {
 	for i := range t.OrphanSnapshots {
 		if t.OrphanSnapshots[i].Snapshot.SameBinding(orphan.Snapshot) {
 			t.OrphanSnapshots[i] = orphan
@@ -1397,7 +1380,7 @@ func upsertOrphanSnapshot(t *NASTarget, orphan OrphanSnapshot) {
 	t.OrphanSnapshots = append(t.OrphanSnapshots, orphan)
 }
 
-func removeOrphanBindingFromTarget(t *NASTarget, snap *RegistrationSnapshot) {
+func removeOrphanBindingFromTarget(t *LumicheraServiceTarget, snap *RegistrationSnapshot) {
 	if snap == nil || len(t.OrphanSnapshots) == 0 {
 		return
 	}
@@ -1411,40 +1394,38 @@ func removeOrphanBindingFromTarget(t *NASTarget, snap *RegistrationSnapshot) {
 	t.OrphanSnapshots = kept
 }
 
-func (r *RegistrationManager) removeOrphanBinding(nasURL string, snap *RegistrationSnapshot) {
+func (r *RegistrationManager) removeOrphanBinding(targetURL string, snap *RegistrationSnapshot) {
 	if snap == nil {
 		return
 	}
 	_, _ = r.store.Update(func(c *Config) error {
-		i := findTargetIndexByURL(c.NASTargets, nasURL)
+		i := findTargetIndexByURL(c.LumicheraServiceTargets, targetURL)
 		if i < 0 {
 			return nil
 		}
-		removeOrphanBindingFromTarget(&c.NASTargets[i], snap)
+		removeOrphanBindingFromTarget(&c.LumicheraServiceTargets[i], snap)
 		return nil
 	})
 }
 
 func isNotFoundError(err error) bool {
-	var nasErr *NASError
-	return errors.As(err, &nasErr) && nasErr.StatusCode == http.StatusNotFound
+	var svcErr *LumicheraServiceError
+	return errors.As(err, &svcErr) && svcErr.StatusCode == http.StatusNotFound
 }
 
-func (r *RegistrationManager) clearActiveAfterDelete(nasURL string, gen int64) {
+func (r *RegistrationManager) clearActiveAfterDelete(targetURL string, gen int64) {
 	now := time.Now().Format(time.RFC3339)
-	r.updateTargetForGeneration(nasURL, gen, func(t *NASTarget) {
+	r.updateTargetForGeneration(targetURL, gen, func(t *LumicheraServiceTarget) {
 		t.ActiveSnapshot = nil
 		t.PendingSnapshot = nil
-		t.Registered = false
-		t.LegacyRegistered = false
 		t.LastSync = now
 	})
 }
 
-func (r *RegistrationManager) finalizeUnregisteredIfClean(nasURL string, gen int64) {
+func (r *RegistrationManager) finalizeUnregisteredIfClean(targetURL string, gen int64) {
 	now := time.Now().Format(time.RFC3339)
-	r.updateTargetForGeneration(nasURL, gen, func(t *NASTarget) {
-		if t.ActiveSnapshot == nil && t.PendingSnapshot == nil && !t.Registered && !t.LegacyRegistered && len(t.OrphanSnapshots) == 0 {
+	r.updateTargetForGeneration(targetURL, gen, func(t *LumicheraServiceTarget) {
+		if t.ActiveSnapshot == nil && t.PendingSnapshot == nil && len(t.OrphanSnapshots) == 0 {
 			t.CurrentState = CurrentUnregistered
 			if t.DesiredState == DesiredUnregistered {
 				t.AppliedGeneration = gen
@@ -1457,12 +1438,12 @@ func (r *RegistrationManager) finalizeUnregisteredIfClean(nasURL string, gen int
 	})
 }
 
-func (r *RegistrationManager) recordUnregisterFailure(nasURL string, gen int64, err error) {
+func (r *RegistrationManager) recordUnregisterFailure(targetURL string, gen int64, err error) {
 	now := time.Now().Format(time.RFC3339)
-	r.updateTargetForGeneration(nasURL, gen, func(t *NASTarget) {
+	r.updateTargetForGeneration(targetURL, gen, func(t *LumicheraServiceTarget) {
 		t.CurrentState = CurrentUnknown
 		t.NextRetryAt = ""
-		t.LastError = formatNASError(err)
+		t.LastError = formatLumicheraServiceError(err)
 		t.LastSync = now
 	})
 }
@@ -1470,9 +1451,9 @@ func (r *RegistrationManager) recordUnregisterFailure(nasURL string, gen int64, 
 func (r *RegistrationManager) markAutoRestoreTargetsManifestError(err error) {
 	now := time.Now().Format(time.RFC3339)
 	_, _ = r.store.Update(func(c *Config) error {
-		for i := range c.NASTargets {
-			t := &c.NASTargets[i]
-			if t.AutoRestore && !t.LegacyConfirmationRequired && t.DesiredState == DesiredRegistered {
+		for i := range c.LumicheraServiceTargets {
+			t := &c.LumicheraServiceTargets[i]
+			if t.AutoRestore && t.DesiredState == DesiredRegistered {
 				t.LastError = err.Error()
 				t.LastSync = now
 			}
@@ -1481,29 +1462,29 @@ func (r *RegistrationManager) markAutoRestoreTargetsManifestError(err error) {
 	})
 }
 
-func (r *RegistrationManager) isCurrentGeneration(nasURL string, gen int64) bool {
+func (r *RegistrationManager) isCurrentGeneration(targetURL string, gen int64) bool {
 	cfg := r.store.Get()
-	idx := findTargetIndexByURL(cfg.NASTargets, nasURL)
-	return idx >= 0 && cfg.NASTargets[idx].Generation == gen
+	idx := findTargetIndexByURL(cfg.LumicheraServiceTargets, targetURL)
+	return idx >= 0 && cfg.LumicheraServiceTargets[idx].Generation == gen
 }
 
-func (r *RegistrationManager) currentRetryAttempt(nasURL string, gen int64) int {
+func (r *RegistrationManager) currentRetryAttempt(targetURL string, gen int64) int {
 	cfg := r.store.Get()
-	idx := findTargetIndexByURL(cfg.NASTargets, nasURL)
-	if idx < 0 || cfg.NASTargets[idx].Generation != gen {
+	idx := findTargetIndexByURL(cfg.LumicheraServiceTargets, targetURL)
+	if idx < 0 || cfg.LumicheraServiceTargets[idx].Generation != gen {
 		return -1
 	}
-	return cfg.NASTargets[idx].RetryAttempt
+	return cfg.LumicheraServiceTargets[idx].RetryAttempt
 }
 
-func (r *RegistrationManager) updateTargetForGeneration(nasURL string, gen int64, fn func(*NASTarget)) bool {
+func (r *RegistrationManager) updateTargetForGeneration(targetURL string, gen int64, fn func(*LumicheraServiceTarget)) bool {
 	applied := false
 	_, _ = r.store.Update(func(c *Config) error {
-		idx := findTargetIndexByURL(c.NASTargets, nasURL)
-		if idx < 0 || c.NASTargets[idx].Generation != gen {
+		idx := findTargetIndexByURL(c.LumicheraServiceTargets, targetURL)
+		if idx < 0 || c.LumicheraServiceTargets[idx].Generation != gen {
 			return nil
 		}
-		fn(&c.NASTargets[idx])
+		fn(&c.LumicheraServiceTargets[idx])
 		applied = true
 		return nil
 	})
@@ -1545,8 +1526,8 @@ func (r *RegistrationManager) computeBackoff(attempt int) time.Duration {
 	return out
 }
 
-func findTargetIndexByURL(list []NASTarget, nasURL string) int {
-	want := targetKey(nasURL)
+func findTargetIndexByURL(list []LumicheraServiceTarget, targetURL string) int {
+	want := targetKey(targetURL)
 	for i, cur := range list {
 		if targetKey(cur.URL) == want {
 			return i

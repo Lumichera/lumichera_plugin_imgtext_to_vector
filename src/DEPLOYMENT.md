@@ -8,7 +8,7 @@
 
 - Lumichera 宿主仅安装最小 `external` 登记 ZIP（仅含 `manifest.json`、`icon.png`、`README.md`、`DEPLOYMENT.md`，确认许可后可含 `LICENSE`）。
 - Python 推理服务、虚拟环境（venv）、本地模型权重与 Go 管理面板由部署方独立维护，严禁打入登记 ZIP。
-- 严禁将真实 Token、NAS 地址、`panel-config.json` 或模型路径写入任何日志或制品。
+- 严禁将真实 Token、lumichera_service 地址、`panel-config.json` 或模型路径写入任何日志或制品。
 
 ---
 
@@ -32,6 +32,12 @@
   ]
 }
 ```
+
+### 在管理面板选择和切换模型
+
+在管理面板填写并保存「模型映射配置」。模型下拉框会列出该文件中的别名。选择后点击「保存部署配置」，可将该模型设为下次启动时的自动加载目标。
+
+推理服务运行后，选择模型并点击「加载所选模型」。已有模型时，按钮会显示「重启并加载所选模型」。切换期间推理会短暂中断，可在状态卡片查看新模型的加载结果。此操作只应用于本次运行。每个模型可使用映射文件中声明的摘要和版本，也可以在面板中填写该模型的覆盖值。
 
 ### 模型目录布局要求
 
@@ -78,6 +84,7 @@ python bootstrap.py \
   --model-name chinese-clip-vit-base-patch16
 ```
 
+- 监听端口已被占用时，启动会退出，并在服务日志中显示冲突的地址和端口。Windows 上每个监听地址和端口只允许一个实例占用。
 - 模型加载失败时 HTTP 进程**保持监听**，`/model/status` 返回 `status="failed"`、稳定 `error_code` 和脱敏 `error`。
 - 修复模型目录或 `models.json` 后，可直接调用 `POST /model/load` 恢复为 `ready`，无需重启进程。
 
@@ -89,10 +96,13 @@ python bootstrap.py \
 go run . --listen 127.0.0.1:18090 --config panel-config.json --pkg-dir src
 ```
 
-- 面板严格以 `src/manifest.json` 作为插件身份唯一数据源；若 Manifest 无效或与旧配置身份字段冲突，面板显示错误并阻断注册。
-- 旧配置迁移的 `registered=true` 默认 `auto_restore=false` 且要求人工确认（界面提供“恢复注册”“注销”“删除记录”）。
+- 推理服务运行时，「启动服务」显示为「服务运行中」并禁用，可使用「重启」或「先注销并停止」。模型是否就绪可在状态卡片查看。
+- 面板严格以 `src/manifest.json` 作为插件身份唯一数据源；若 Manifest 无效，面板显示错误并阻断注册。
+- 面板启动时对 `panel-config.json` 执行严格 JSON 解码，遇到未知或已移除的旧配置字段（如 `nas_targets`、`nas_url`、`plugin_id`、`plugin_name`、`description`、`author`、`homepage`、`registered`、`legacy_registered`、`legacy_confirmation_required`）会直接拒绝加载并指出字段名。
+- 若从含非空旧目标列表的历史配置升级，请先清理旧远端注册，或确认保留原始绑定信息并将可用快照手动转换为现行结构（`lumichera_service_targets`、`lumichera_service_url`、`desired_state`、`current_state`、`auto_restore`）；仅有旧布尔标记且无冻结快照的记录无法根据当前 URL、Token 或 Manifest 自动重建历史远端绑定。
 - Token、对外上报地址或 Manifest 变更时，严格执行“先用冻结旧快照 `DELETE` 注销 -> 成功后用新快照 `POST` 注册”。
-- 停止服务或退出面板前，统一取消重试并在共享总超时内按旧快照注销所有已注册 NAS 目标。
+- 停止服务或退出面板前，统一取消重试并在共享总超时内按旧快照注销所有已注册 `lumichera_service` 目标。
+- 本地推理服务优雅关闭超时后，面板会尝试强制结束进程。Windows 面板通过 Job Object 一并清理启动器及其子进程。若超时仍无法确认退出，面板会释放停服限制并报告错误，重启请求也会停止在这一阶段。
 
 ---
 

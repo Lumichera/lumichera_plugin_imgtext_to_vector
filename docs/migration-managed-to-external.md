@@ -12,7 +12,7 @@
 - [ ] 已确定且尚未占用的新 SemVer（无 `v` 前缀、无 `+build`；若 `1.0.0` 已进入 Release/Registry，禁止覆盖复用），并确认 Git Tag 与制品版本一致。
 - [ ] 已确认真实本地模型目录、唯一权重文件、`model_weight_sha256` 与独立 `model_version`。
 - [ ] 已确认开源许可/授权来源（确认前登记包不包含 `LICENSE`）。
-- [ ] 已轮换开发/测试阶段暴露或存留于本地配置的真实 Bearer Token 与 NAS 地址。
+- [ ] 已轮换开发/测试阶段暴露或存留于本地配置的真实 Bearer Token 与 `lumichera_service` 地址。
 - [ ] 已完成配置、旧安装包、模型映射及持久化数据的完整备份，并已演练/核验备份可恢复。
 - [ ] 已登记维护窗口、回滚窗口与操作责任人。
 
@@ -47,8 +47,8 @@
    - 验证 `GET /model/status` 返回四个字符串字段（`status`/`error`/`error_code`/`model_version`）并达到 `ready`；
    - 验证真实本地权重离线加载、`model_weight_sha256` 校验与 `/text_to_vector`、`/image_to_vector` 512 维单位向量推理。
 8. **通过 Go 管理面板发起 external 注册**：
-   - 核对面板加载的 `manifest.json` 身份无冲突；
-   - 若是从旧配置迁移，先在界面显式确认旧目标意图（默认 `auto_restore=false`）；
+   - 核对面板加载的 `manifest.json` 校验通过，且 `panel-config.json` 已使用现行配置结构（不含 `nas_targets`、`nas_url`、旧身份覆盖字段或旧注册布尔字段）；
+   - 若历史配置存在非空旧目标列表，先清理旧远端注册，或保留原始绑定信息并将可用快照转换为现行结构后再启动面板；
    - 执行注册，验证宿主内已登记的包身份、运行服务版本与健康检查均一致；
    - 验证 Token 或上报 URL 变更时按“先旧快照 `DELETE` -> 再新快照 `POST`”执行且无旧注册残留。
 9. **退出维护窗口**：抽检真实图文检索业务正常后恢复流量并记录验收数据（平台、Lumichera 版本、模型版本、`artifact_sha256`）。
@@ -60,7 +60,7 @@
 当迁移验证失败或在回滚窗口内出现不可接受异常时执行：
 
 1. **冻结切换**：立即停止一切新的注册、重试或配置变更操作。
-2. **注销 `external` 实例**：使用最近成功注册时冻结的 `active_snapshot`（旧 NAS URL、旧服务 URL、旧 Token 与旧身份）向目标宿主发送 `DELETE /appstore/expand/register`。
+2. **注销 `external` 实例**：使用最近成功注册时冻结的 `active_snapshot`（旧 `lumichera_service` URL、旧服务 URL、旧 Token 与旧身份）向目标宿主发送 `DELETE /appstore/expand/register`。
    - **关键约束**：若 `DELETE` 注销失败，**必须记录宿主残留并将回滚标记为“未完成”**，严禁声称已完全恢复。
 3. **停止并卸载 `external` 组件**：停止独立 Python external 服务并确认端口释放；在目标宿主卸载 `external` 登记包。
 4. **恢复旧 `managed` 制品**：重新安装已备份的旧版 `managed` 扩展包并核对版本与摘要。

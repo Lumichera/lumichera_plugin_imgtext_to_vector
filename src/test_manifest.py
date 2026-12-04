@@ -227,6 +227,73 @@ class TestExternalExpandManifest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 build_candidate.inspect_candidate(zip_path)
 
+    def test_leak_scanner_detects_token_and_urls_across_new_and_legacy_configs_and_snapshots(self):
+        # 构造隔离的脱敏临时配置，同时包含新旧顶层键及三类快照中的两种 URL 键与 Token
+        secret_token = "tok_secret_isolation_test_1234567890"
+        cases = [
+            ("token", secret_token),
+            ("new_top_url", "http://10.99.1.10:8962"),
+            ("new_active_url", "http://10.99.1.11:8962"),
+            ("new_pending_legacy_url", "http://10.99.1.12:8962"),
+            ("new_orphan_url", "http://10.99.1.13:8962"),
+            ("legacy_top_url", "http://10.99.2.10:8962"),
+            ("legacy_active_url", "http://10.99.2.11:8962"),
+            ("legacy_pending_new_url", "http://10.99.2.12:8962"),
+            ("legacy_orphan_url", "http://10.99.2.13:8962"),
+            ("upper_legacy_top_url", "http://10.99.3.10:8962"),
+            ("upper_legacy_snap_url", "http://10.99.3.11:8962"),
+        ]
+        cfg_doc = {
+            "token": secret_token,
+            "lumichera_service_targets": [
+                {
+                    "url": "http://10.99.1.10:8962",
+                    "active_snapshot": {"lumichera_service_url": "http://10.99.1.11:8962"},
+                    "pending_snapshot": {"nas_url": "http://10.99.1.12:8962"},
+                    "orphan_snapshots": [
+                        {"snapshot": {"lumichera_service_url": "http://10.99.1.13:8962"}}
+                    ],
+                }
+            ],
+            "nas_targets": [
+                {
+                    "url": "http://10.99.2.10:8962",
+                    "active_snapshot": {"nas_url": "http://10.99.2.11:8962"},
+                    "pending_snapshot": {"lumichera_service_url": "http://10.99.2.12:8962"},
+                    "orphan_snapshots": [
+                        {"snapshot": {"nas_url": "http://10.99.2.13:8962"}}
+                    ],
+                }
+            ],
+            "NAS_TARGETS": [
+                {
+                    "URL": "http://10.99.3.10:8962",
+                    "active_snapshot": {"NAS_URL": "http://10.99.3.11:8962"},
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            cfg_path = root / "isolated-panel-config.json"
+            cfg_path.write_text(json.dumps(cfg_doc), encoding="utf-8")
+
+            for label, secret_val in cases:
+                pkg = root / f"pkg-{label}"
+                pkg.mkdir()
+                for fname in ("manifest.json", "icon.png", "DEPLOYMENT.md"):
+                    (pkg / fname).write_bytes((PKG_DIR / fname).read_bytes())
+                (pkg / "README.md").write_text(f"# Leak test\nref: {secret_val}\n", encoding="utf-8")
+
+                out_dir = root / f"out-{label}"
+                zip_path, assets_path, meta_path = build_candidate.build_candidate(pkg, out_dir)
+                with self.assertRaises(RuntimeError) as ctx:
+                    build_candidate.inspect_candidate(
+                        zip_path, assets_path, meta_path, panel_config_path=cfg_path
+                    )
+                err_text = str(ctx.exception)
+                self.assertIn("sensitive value from local panel-config.json leaked", err_text)
+                self.assertNotIn(secret_val, err_text, f"diagnostic must not print raw secret for {label}")
+
 
 if __name__ == "__main__":
     unittest.main()

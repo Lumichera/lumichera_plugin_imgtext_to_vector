@@ -735,7 +735,9 @@ def _listen_socket(host: str, port: int) -> socket.socket:
     for family, socktype, proto, _, addr in addr_infos:
         sock = socket.socket(family, socktype, proto)
         try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            # Windows allows a second listener on the same address with SO_REUSEADDR.
+            option = socket.SO_EXCLUSIVEADDRUSE if os.name == "nt" else socket.SO_REUSEADDR
+            sock.setsockopt(socket.SOL_SOCKET, option, 1)
             sock.bind(addr)
             sock.listen(2048)
             return sock
@@ -1292,7 +1294,11 @@ if __name__ == "__main__":
         print(_t("token_required"), file=sys.stderr, flush=True)
         raise SystemExit(2)
 
-    sock = _listen_socket(startup_args.host, startup_args.port)
+    try:
+        sock = _listen_socket(startup_args.host, startup_args.port)
+    except OSError as exc:
+        print(f"{_t('listen_fail', startup_args.host, startup_args.port)}: {exc}", file=sys.stderr, flush=True)
+        raise SystemExit(1) from None
     actual_port = sock.getsockname()[1]
     print(f"LUMICHERA_LISTEN {actual_port}", flush=True)
     auth_hint = _t("auth_on")

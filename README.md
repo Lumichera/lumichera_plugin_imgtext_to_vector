@@ -5,6 +5,7 @@
 - [部署与模型准备](src/DEPLOYMENT.md)
 - [服务 API](src/API.md)
 - [登记包说明](src/README.md)
+- [官方 Registry 收录操作手册](docs/official-registry-release.md)
 - [迁移与回滚](docs/migration-managed-to-external.md)
 - [授权状态](LICENSE-STATUS.md)
 - [版本变更](CHANGELOG.md)

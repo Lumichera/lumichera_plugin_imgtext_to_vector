@@ -45,7 +45,7 @@ func main() {
 	}
 
 	mgr := panel.NewServiceManager(store, absPkgDir)
-	srv := panel.NewServer(store, mgr, panel.NewNASClient(), absPkgDir)
+	srv := panel.NewServer(store, mgr, panel.NewLumicheraServiceClient(), absPkgDir)
 	if authTok != "" {
 		srv.SetPanelAuthToken(authTok)
 	}
@@ -121,7 +121,9 @@ func main() {
 		}
 		if mgr.Snapshot().Running {
 			log.Printf("正在停止本地推理服务...")
-			_ = mgr.Stop()
+			if err := mgr.Stop(); err != nil {
+				log.Printf("停止本地推理服务失败: %v", err)
+			}
 		}
 	}
 }

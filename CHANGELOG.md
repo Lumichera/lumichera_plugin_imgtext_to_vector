@@ -10,7 +10,7 @@
 
 - **Manifest & Identity Single Source of Truth**:
   - Switched `lumichera_plugin_imgtext_to_vector/manifest.json` from `managed` to `external` and removed the `runtime` block.
-  - Added strict fail-closed Go manifest validation in `panel/manifest.go` (schema, identity, SemVer without `v`/`+build`, PNG icon containment, forbidden `runtime`, legacy config identity conflict detection).
+  - Added strict fail-closed Go manifest validation in `panel/manifest.go` (schema, identity, SemVer without `v`/`+build`, PNG icon containment, forbidden `runtime`).
   - Removed plugin identity override fields from panel config and UI.
 - **Python External Service Contract (`lumichera_plugin_imgtext_to_vector/ai.py`)**:
   - Enforced mandatory Bearer authentication on all HTTP endpoints (empty `--token` fails startup except `--check-env`; middleware fails closed with `401`).
@@ -25,9 +25,12 @@
 - **Go Panel Registration State Machine (`panel/registration.go`, `panel/server.go`, `main.go`)**:
   - Implemented per-target `desired/current/generation/applied_generation` coordinator with immutable `active_snapshot`/`pending_snapshot` and persisted `orphan_snapshots`.
   - Enforced `old DELETE -> new POST` on Token/URL/Manifest changes, preserving `active_snapshot` on failed unregister; deferred Token/URL registration when service is stopped via `MarkPendingConfigChange()` until `OnServiceStarted()`.
-  - Unified cancellable worker context and added compensating `DELETE` for stale-generation `POST` across success, cancel, timeout, connection drop, and unknown remote outcomes, persisting failed compensations as `orphan_snapshots` with `POST /api/nas/{i}/cleanup-orphans`.
+  - Unified cancellable worker context and added compensating `DELETE` for stale-generation `POST` across success, cancel, timeout, connection drop, and unknown remote outcomes, persisting failed compensations as `orphan_snapshots` with `POST /api/lumichera_service/{i}/cleanup-orphans`.
+  - **Breaking Panel API & Host Naming Alignment (`lumichera_service`)**:
+    - Replaced legacy `/api/nas/*` routes with `POST /api/lumichera_service/register`, `POST /api/lumichera_service/{i}/register`, `POST /api/lumichera_service/{i}/unregister`, `POST /api/lumichera_service/{i}/cleanup-orphans`, and `DELETE /api/lumichera_service/{i}` (legacy `/api/nas/*` routes now return `404`; callers must switch to the new URLs).
+    - Migrated panel config and `/api/state` fields from `nas_targets` / `nas_url` to `lumichera_service_targets` / `lumichera_service_url`, and removed legacy config compatibility. Panel startup now performs strict JSON decoding and rejects unknown or legacy fields (`nas_targets`, `nas_url` in any snapshot, `plugin_id`/`plugin_name`/`description`/`author`/`homepage`, `registered`, `legacy_registered`, `legacy_confirmation_required`). Operators upgrading from legacy configs with non-empty targets must clean up old remote registrations first or migrate usable snapshots to the current schema before starting the panel.
   - Implemented classified bounded cancellable retries (no auto-retry on 400/401/403/mode conflict/500 health failure).
-  - Migrated legacy `registered=true` entries with `auto_restore=false` and `legacy_confirmation_required=true`.
+  - Removed legacy `registered`, `legacy_registered`, and `legacy_confirmation_required` persistence, API fields, UI prompts, and fallback unregistration; registration lifecycle relies exclusively on `desired_state`, `current_state`, `auto_restore`, and persisted registration snapshots.
   - Added unified-timeout shutdown unregistration that waits for active workers/compensations before re-reading active/orphan snapshots and finalizing cleanup.
   - Masked Bearer Token in `/api/state` (`has_token`/`token_masked`), added one-time `token_once` on rotation, enforced `--panel-auth-token` for non-loopback listening, and removed hardcoded `/icon.png` fallback.
 - **Candidate Packaging & Documentation**:

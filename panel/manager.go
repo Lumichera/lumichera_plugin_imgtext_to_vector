@@ -22,6 +22,8 @@ const (
 	maxPanelLogLines   = 400
 	pollStatusInterval = 2 * time.Second
 	serviceStopTimeout = 8 * time.Second
+	servicePipeTimeout = 2 * time.Second
+	serviceReapTimeout = 4 * time.Second
 )
 
 // ModelMemory matches ai.py GET /model/status memory object.
@@ -48,35 +50,39 @@ type ModelStatus struct {
 
 // ServiceSnapshot describes the live local external service subprocess state.
 type ServiceSnapshot struct {
-	Running      bool         `json:"running"`
-	PID          int          `json:"pid"`
-	StartedAt    string       `json:"started_at"`
-	BoundPort    int          `json:"bound_port"`
-	LocalURL     string       `json:"local_url"`
-	AdvertiseURL string       `json:"advertise_url"`
-	LastError    string       `json:"last_error"`
-	Model        *ModelStatus `json:"model"`
-	TokenChanged bool         `json:"token_changed"`
+	Running              bool         `json:"running"`
+	PID                  int          `json:"pid"`
+	StartedAt            string       `json:"started_at"`
+	BoundPort            int          `json:"bound_port"`
+	LocalURL             string       `json:"local_url"`
+	AdvertiseURL         string       `json:"advertise_url"`
+	LastError            string       `json:"last_error"`
+	Model                *ModelStatus `json:"model"`
+	TokenChanged         bool         `json:"token_changed"`
+	ModelRegistryChanged bool         `json:"model_registry_changed"`
 }
 
 // ServiceManager manages the independent Python external inference subprocess.
 type ServiceManager struct {
-	mu           sync.Mutex
-	store        *ConfigStore
-	pkgDir       string
-	cmd          *exec.Cmd
-	done         chan struct{}
-	stopPoll     context.CancelFunc
-	startedAt    time.Time
-	boundPort    int
-	activeToken  string
-	activeHost   string
-	lastError    string
-	model        *ModelStatus
-	logs         []string
-	httpClient   *http.Client
-	onStatusHook func()
-	onExitHook   func(err error)
+	mu                 sync.Mutex
+	store              *ConfigStore
+	pkgDir             string
+	cmd                *exec.Cmd
+	done               chan struct{}
+	closeJob           func() error
+	stopPoll           context.CancelFunc
+	startedAt          time.Time
+	boundPort          int
+	activeToken        string
+	activeHost         string
+	activeModelsConfig string
+	activeModelsRoot   string
+	lastError          string
+	model              *ModelStatus
+	logs               []string
+	httpClient         *http.Client
+	onStatusHook       func()
+	onExitHook         func(err error)
 }
 
 func NewServiceManager(store *ConfigStore, pkgDir string) *ServiceManager {
@@ -110,6 +116,10 @@ func (m *ServiceManager) notify() {
 }
 
 func (m *ServiceManager) Start(ctx context.Context) error {
+	return m.start(ctx, nil)
+}
+
+func (m *ServiceManager) start(ctx context.Context, selected *modelSelection) error {
 	m.mu.Lock()
 	if m.runningLocked() {
 		pid := m.cmd.Process.Pid
@@ -151,8 +161,11 @@ func (m *ServiceManager) Start(ctx context.Context) error {
 		}
 		args = append(args, "--models-root", rootPath)
 	}
-	if cfg.AutoLoad && cfg.ModelName != "" {
-		args = append(args, "--auto-load", "--model-name", cfg.ModelName)
+	if selected != nil {
+		args = append(args, "--auto-load", "--model-name", string(selected.Name),
+			"--model-sha256="+selected.SHA256, "--model-version="+selected.Version)
+	} else if cfg.AutoLoad && cfg.ModelName != "" {
+		args = append(args, "--auto-load", "--model-name", string(cfg.ModelName))
 		if cfg.ModelWeightSHA256 != "" {
 			args = append(args, "--model-sha256", cfg.ModelWeightSHA256)
 		}
@@ -166,9 +179,11 @@ func (m *ServiceManager) Start(ctx context.Context) error {
 	cmd.Env = buildManagedEnv(cfg)
 	cmd.Stdout = m
 	cmd.Stderr = m
+	cmd.WaitDelay = servicePipeTimeout
 
 	m.appendLocked(fmt.Sprintf("starting: %s %s", cfg.PythonPath, sanitizeLogArgs(args)))
-	if err := cmd.Start(); err != nil {
+	closeJob, err := startServiceProcess(cmd)
+	if err != nil {
 		m.lastError = err.Error()
 		m.appendLocked("start failed: " + err.Error())
 		m.mu.Unlock()
@@ -180,18 +195,21 @@ func (m *ServiceManager) Start(ctx context.Context) error {
 	pollCtx, cancelPoll := context.WithCancel(context.Background())
 	m.cmd = cmd
 	m.done = done
+	m.closeJob = closeJob
 	m.stopPoll = cancelPoll
 	m.startedAt = time.Now()
-	m.boundPort = cfg.ServicePort
+	m.boundPort = 0
 	m.activeToken = cfg.Token
 	m.activeHost = cfg.ServiceHost
+	m.activeModelsConfig = cfg.ModelsConfig
+	m.activeModelsRoot = cfg.ModelsRoot
 	m.lastError = ""
 	m.model = nil
 	m.appendLocked(fmt.Sprintf("started PID=%d", cmd.Process.Pid))
 	m.mu.Unlock()
 	m.notify()
 
-	go m.reap(cmd, done)
+	go m.reap(cmd, done, closeJob)
 	go m.pollStatusLoop(pollCtx)
 
 	select {
@@ -214,7 +232,7 @@ func (m *ServiceManager) Stop() error {
 	m.mu.Lock()
 	cmd := m.cmd
 	done := m.done
-	cancel := m.stopPoll
+	closeJob := m.closeJob
 	baseURL := m.localURLLocked(m.store.Get())
 	token := m.activeToken
 	m.mu.Unlock()
@@ -222,29 +240,45 @@ func (m *ServiceManager) Stop() error {
 	if cmd == nil || cmd.Process == nil {
 		return errors.New("service is not running")
 	}
-	if cancel != nil {
-		cancel()
-	}
 
-	m.append("sending POST /shutdown ...")
 	if baseURL != "" {
+		m.append("sending POST /shutdown ...")
 		if err := m.postJSON(baseURL, token, "/shutdown", nil, 4*time.Second, nil); err != nil {
-			m.append("POST /shutdown failed, terminating process: " + err.Error())
-			_ = cmd.Process.Kill()
+			m.append("POST /shutdown failed, forcing service termination: " + err.Error())
+		} else if waitForServiceExit(done, serviceStopTimeout) {
+			m.append("service stopped")
+			return nil
+		} else {
+			m.append("graceful shutdown timed out, forcing service termination")
 		}
-	} else {
-		_ = cmd.Process.Kill()
 	}
 
-	select {
-	case <-done:
-	case <-time.After(serviceStopTimeout):
-		m.append("graceful shutdown timed out, killing process")
-		_ = cmd.Process.Kill()
-		<-done
+	terminate := cmd.Process.Kill
+	if closeJob != nil {
+		terminate = closeJob
+	}
+	killErr := terminate()
+	if killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
+		m.append("could not terminate service: " + killErr.Error())
+	}
+	if !waitForServiceExit(done, serviceReapTimeout) {
+		err := errors.New("timed out waiting for service to exit after forced termination")
+		m.append(err.Error())
+		return errors.Join(err, killErr)
 	}
 	m.append("service stopped")
 	return nil
+}
+
+func waitForServiceExit(done <-chan struct{}, timeout time.Duration) bool {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 func (m *ServiceManager) Restart(ctx context.Context) error {
@@ -330,6 +364,7 @@ func (m *ServiceManager) RefreshStatus() (*ModelStatus, error) {
 		m.mu.Unlock()
 		return nil, errors.New("service is not running")
 	}
+	cmd := m.cmd
 	baseURL := m.localURLLocked(m.store.Get())
 	token := m.activeToken
 	m.mu.Unlock()
@@ -351,14 +386,14 @@ func (m *ServiceManager) RefreshStatus() (*ModelStatus, error) {
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, extractNASMessage(raw))
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, extractLumicheraServiceMessage(raw))
 	}
 	var st ModelStatus
 	if err := json.Unmarshal(raw, &st); err != nil {
 		return nil, err
 	}
 	m.mu.Lock()
-	if m.runningLocked() {
+	if m.cmd == cmd {
 		copied := st
 		m.model = &copied
 		m.lastError = ""
@@ -375,16 +410,17 @@ func (m *ServiceManager) Snapshot() ServiceSnapshot {
 
 	running := m.runningLocked()
 	port := cfg.ServicePort
-	if running && m.boundPort > 0 {
+	if running {
 		port = m.boundPort
 	}
 	snap := ServiceSnapshot{
-		Running:      running,
-		BoundPort:    port,
-		LocalURL:     m.localURLLocked(cfg),
-		AdvertiseURL: cfg.EffectiveAdvertiseURL(port),
-		LastError:    m.lastError,
-		TokenChanged: running && m.activeToken != "" && m.activeToken != cfg.Token,
+		Running:              running,
+		BoundPort:            port,
+		LocalURL:             m.localURLLocked(cfg),
+		AdvertiseURL:         cfg.EffectiveAdvertiseURL(port),
+		LastError:            m.lastError,
+		TokenChanged:         running && m.activeToken != "" && m.activeToken != cfg.Token,
+		ModelRegistryChanged: running && (m.activeModelsConfig != cfg.ModelsConfig || m.activeModelsRoot != cfg.ModelsRoot),
 	}
 	if running {
 		snap.PID = m.cmd.Process.Pid
@@ -475,8 +511,13 @@ func (m *ServiceManager) pollStatusLoop(ctx context.Context) {
 	}
 }
 
-func (m *ServiceManager) reap(cmd *exec.Cmd, done chan struct{}) {
+func (m *ServiceManager) reap(cmd *exec.Cmd, done chan struct{}, closeJob func() error) {
 	err := cmd.Wait()
+	if closeJob != nil {
+		if closeErr := closeJob(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close service job: %w", closeErr))
+		}
+	}
 	m.mu.Lock()
 	var exitHook func(error)
 	if m.cmd == cmd {
@@ -486,9 +527,12 @@ func (m *ServiceManager) reap(cmd *exec.Cmd, done chan struct{}) {
 		}
 		m.cmd = nil
 		m.done = nil
+		m.closeJob = nil
 		m.boundPort = 0
 		m.activeToken = ""
 		m.activeHost = ""
+		m.activeModelsConfig = ""
+		m.activeModelsRoot = ""
 		m.model = nil
 		if err != nil {
 			m.lastError = err.Error()
@@ -499,8 +543,8 @@ func (m *ServiceManager) reap(cmd *exec.Cmd, done chan struct{}) {
 		exitHook = m.onExitHook
 	}
 	m.mu.Unlock()
-	m.notify()
 	close(done)
+	m.notify()
 	if exitHook != nil {
 		exitHook(err)
 	}
@@ -533,7 +577,7 @@ func (m *ServiceManager) postJSON(baseURL, token, path string, payload any, time
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, extractNASMessage(raw))
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, extractLumicheraServiceMessage(raw))
 	}
 	if dest != nil && len(raw) > 0 {
 		return json.Unmarshal(raw, dest)
@@ -547,6 +591,9 @@ func (m *ServiceManager) runningLocked() bool {
 
 func (m *ServiceManager) localURLLocked(cfg Config) string {
 	if m.runningLocked() {
+		if m.boundPort == 0 {
+			return ""
+		}
 		cp := cfg
 		if m.activeHost != "" {
 			cp.ServiceHost = m.activeHost
@@ -587,7 +634,7 @@ func buildManagedEnv(cfg Config) []string {
 	drop := map[string]bool{
 		"LUMICHERA_PLUGIN_IMGTEXT_TO_VECTOR_AI_TOKEN":     true,
 		"LUMICHERA_PLUGIN_IMGTEXT_TO_VECTOR_AI_PAIRS":     true,
-		"LUMICHERA_UI_LANGUAGE":                         true,
+		"LUMICHERA_UI_LANGUAGE":                           true,
 		"LUMICHERA_PLUGIN_IMGTEXT_TO_VECTOR_TORCH_DEVICE": true,
 	}
 	out := make([]string, 0, len(os.Environ())+4)

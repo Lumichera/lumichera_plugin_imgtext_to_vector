@@ -110,9 +110,9 @@
         </div>
       </div>
       <div class="row">
-        <button class="primary" onclick="act('/api/service/start')">启动服务</button>
-        <button onclick="act('/api/service/restart')">重启</button>
-        <button class="danger" onclick="act('/api/service/stop')">先注销并停止</button>
+        <button id="btnStartService" class="primary" onclick="changeService('start')" disabled>启动服务</button>
+        <button id="btnRestartService" onclick="changeService('restart')" disabled>重启</button>
+        <button id="btnStopService" class="danger" onclick="changeService('stop')" disabled>先注销并停止</button>
       </div>
     </header>
 
@@ -154,7 +154,7 @@
           <div class="k">设备 / 内存</div><div class="v" id="stMem">-</div>
         </div>
         <div class="row">
-          <button onclick="loadModel()">手动加载 / 恢复模型</button>
+          <button id="btnLoadModel" onclick="loadModel()" disabled>加载所选模型</button>
           <input type="text" id="testText" value="红色连衣裙" style="max-width:170px" placeholder="测试文本" />
           <button onclick="testVector()">测试转向量</button>
         </div>
@@ -206,13 +206,14 @@
             <select id="cfgDevice"></select>
           </label>
           <label>模型映射配置（models.json）
-            <input type="text" id="cfgModelsCfg" placeholder="models.json" />
+            <input type="text" id="cfgModelsCfg" placeholder="models.json" oninput="renderModelControls()" />
           </label>
           <label>受控模型根目录（可选覆盖）
             <input type="text" id="cfgModelsRoot" placeholder="留空使用 models.json 内置路径" />
           </label>
-          <label>模型别名（须已在 models.json 配置）
-            <input type="text" id="cfgModel" placeholder="chinese-clip-vit-base-patch16" />
+          <label>模型
+            <select id="cfgModel" onchange="selectModel()" aria-describedby="modelOptionsHint" disabled></select>
+            <span class="hint" id="modelOptionsHint" aria-live="polite"></span>
           </label>
           <label>期望 model_weight_sha256（可选 64 位十六进制）
             <input type="text" id="cfgModelSha" placeholder="留空使用 models.json 声明摘要" />
@@ -233,16 +234,16 @@
 
       <section class="card full">
         <h2>
-          <span>NAS External 注册状态机（desired / current / generation）</span>
+          <span>Lumichera 服务 External 注册状态机（desired / current / generation）</span>
           <span class="badge ok">旧快照先 DELETE 再新 POST</span>
         </h2>
         <p class="hint">
-          <code>current_state</code> 仅代表面板最近成功应用的本地状态，不等同于 NAS 实时状态。旧配置迁移的 <code>registered=true</code> 默认关闭 <code>auto_restore</code>，需人工确认。
+          <code>current_state</code> 仅代表面板最近成功应用的本地状态，不等同于 lumichera_service 实时状态。
         </p>
         <div class="row">
-          <input type="text" id="nasName" placeholder="备注名称（可选）" style="max-width:200px" />
-          <input type="text" id="nasUrl" placeholder="NAS 地址，例如 http://127.0.0.1:8962" style="flex:1;min-width:260px" />
-          <button id="btnAddNas" class="primary" onclick="registerNAS()">添加并注册</button>
+          <input type="text" id="serviceName" placeholder="备注名称（可选）" style="max-width:200px" />
+          <input type="text" id="serviceUrl" placeholder="lumichera_service 地址，例如 http://127.0.0.1:8962" style="flex:1;min-width:260px" />
+          <button id="btnAddService" class="primary" onclick="registerLumicheraService()">添加并注册</button>
         </div>
         <table>
           <thead>
@@ -254,7 +255,7 @@
               <th>操作</th>
             </tr>
           </thead>
-          <tbody id="nasRows"></tbody>
+          <tbody id="serviceRows"></tbody>
         </table>
       </section>
 
@@ -270,6 +271,11 @@
 
   <script>
     let formInit = false;
+    let modelState = null;
+    let modelOptionsKey = null;
+    let loadingModel = false;
+    let serviceAction = '';
+    let serviceActionRevision = 0;
 
     function showToast(msg, isErr = false) {
       const el = document.getElementById('toast');
@@ -325,6 +331,67 @@
       }
     }
 
+    function modelRegistryEdited() {
+      return document.getElementById('cfgModelsCfg').value.trim() !== (modelState?.config.models_config || '');
+    }
+
+    function renderModelControls(preferred) {
+      if (!modelState) return;
+      const { config, service, models, error } = modelState;
+      const select = document.getElementById('cfgModel');
+      const optionsKey = JSON.stringify(models);
+      if (optionsKey !== modelOptionsKey) {
+        fillSelect('cfgModel', ['', ...models], preferred ?? (select.value || config.model_name || ''));
+        select.options[0].textContent = '请选择模型';
+        select.options[0].disabled = true;
+        modelOptionsKey = optionsKey;
+      }
+      if (preferred !== undefined) {
+        select.value = models.includes(preferred) ? preferred : '';
+      }
+
+      const registryEdited = modelRegistryEdited();
+      const hasSelection = !registryEdited && models.includes(select.value);
+      select.disabled = registryEdited || models.length === 0;
+      document.getElementById('cfgModelSha').disabled = !hasSelection;
+      document.getElementById('cfgModelVer').disabled = !hasSelection;
+      let hint = '';
+      if (registryEdited) hint = '保存模型映射配置后可选择模型。';
+      else if (error) hint = error;
+      else if (models.length === 0) hint = '模型映射文件中没有模型。';
+      else if (!hasSelection && config.model_name) hint = '已保存的模型不在当前映射中，请重新选择。';
+      const hintElement = document.getElementById('modelOptionsHint');
+      if (hintElement.textContent !== hint) hintElement.textContent = hint;
+
+      const button = document.getElementById('btnLoadModel');
+      const ready = service.model?.status === 'ready';
+      button.textContent = ready || service.model_registry_changed ? '重启并加载所选模型' : '加载所选模型';
+      const alreadyLoaded = ready && service.model.loaded_model_name === select.value && !service.model_registry_changed;
+      button.disabled = loadingModel || !hasSelection || !service.running || !service.model ||
+        service.model.status === 'loading' || alreadyLoaded;
+    }
+
+    function selectModel() {
+      const cfg = modelState.config;
+      const savedModel = document.getElementById('cfgModel').value === cfg.model_name;
+      document.getElementById('cfgModelSha').value = savedModel ? (cfg.model_weight_sha256 || '') : '';
+      document.getElementById('cfgModelVer').value = savedModel ? (cfg.model_version || '') : '';
+      renderModelControls();
+    }
+
+    function renderServiceControls() {
+      const running = modelState?.service.running;
+      const start = document.getElementById('btnStartService');
+      const restart = document.getElementById('btnRestartService');
+      const stop = document.getElementById('btnStopService');
+      start.textContent = serviceAction === 'start' ? '正在启动…' : (running ? '服务运行中' : '启动服务');
+      restart.textContent = serviceAction === 'restart' ? '正在重启…' : '重启';
+      stop.textContent = serviceAction === 'stop' ? '正在注销并停止…' : '先注销并停止';
+      start.disabled = !!serviceAction || running !== false;
+      restart.disabled = !!serviceAction || !running;
+      stop.disabled = !!serviceAction || !running;
+    }
+
     function render(state) {
       const cfg = state.config || {};
       const svc = state.service || {};
@@ -333,18 +400,18 @@
 
       const mErrBox = document.getElementById('manifestErr');
       const mBadge = document.getElementById('manifestBadge');
-      const btnAddNas = document.getElementById('btnAddNas');
+      const btnAddService = document.getElementById('btnAddService');
       if (man.valid) {
         mErrBox.style.display = 'none';
         mBadge.textContent = 'Manifest 有效';
         mBadge.className = 'badge ok';
-        btnAddNas.disabled = false;
+        btnAddService.disabled = false;
       } else {
         mErrBox.style.display = 'block';
         mErrBox.textContent = 'Manifest 严格校验失败（已阻断注册）：' + (man.error || '未知错误');
         mBadge.textContent = '校验失败 · 阻断注册';
         mBadge.className = 'badge err';
-        btnAddNas.disabled = true;
+        btnAddService.disabled = true;
       }
 
       document.getElementById('subTitle').textContent =
@@ -398,7 +465,8 @@
         document.getElementById('stMem').textContent = '-';
       }
 
-      if (!formInit) {
+      const initForm = !formInit;
+      if (initForm) {
         fillSelect('cfgDevice', state.devices || [], cfg.torch_device);
         document.getElementById('cfgPython').value = cfg.python_path || 'python';
         document.getElementById('cfgEntry').value = cfg.entry_script || 'bootstrap.py';
@@ -407,30 +475,28 @@
         document.getElementById('cfgAdv').value = cfg.advertise_url || '';
         document.getElementById('cfgModelsCfg').value = cfg.models_config || '';
         document.getElementById('cfgModelsRoot').value = cfg.models_root || '';
-        document.getElementById('cfgModel').value = cfg.model_name || '';
         document.getElementById('cfgModelSha').value = cfg.model_weight_sha256 || '';
         document.getElementById('cfgModelVer').value = cfg.model_version || '';
         document.getElementById('cfgAutoLoad').checked = !!cfg.auto_load;
         document.getElementById('cfgAutoStart').checked = !!cfg.auto_start;
         formInit = true;
       }
+      modelState = { config: cfg, service: svc, models: state.models || [], error: state.models_error };
+      renderModelControls(initForm ? (cfg.model_name || '') : undefined);
+      renderServiceControls();
 
-      const tbody = document.getElementById('nasRows');
+      const tbody = document.getElementById('serviceRows');
       tbody.innerHTML = '';
-      const targets = cfg.nas_targets || [];
+      const targets = cfg.lumichera_service_targets || [];
       if (targets.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">尚未添加 NAS 主程序</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">尚未添加 lumichera_service 主程序</td></tr>';
       } else {
         targets.forEach((t, idx) => {
           const tr = document.createElement('tr');
           let stateCls = '';
           if (t.current_state === 'registered') stateCls = 'ok';
           else if (t.current_state === 'retry_wait' || t.current_state === 'registering' || t.current_state === 'unregistering') stateCls = 'warn';
-          else if (t.last_error || t.legacy_confirmation_required) stateCls = 'err';
-
-          const legacyTag = t.legacy_confirmation_required
-            ? '<div class="sub"><span class="badge warn">旧配置 registered=true 待人工确认</span></div>'
-            : '';
+          else if (t.last_error) stateCls = 'err';
 
           const autoTag = t.auto_restore
             ? '<span class="badge ok">auto_restore=true</span>'
@@ -438,7 +504,9 @@
 
           const snapInfo = t.has_active_snapshot && t.active_snapshot
             ? `<div class="sub">active: v${escapeHtml(t.active_snapshot.version)} @ ${escapeHtml(t.active_snapshot.service_url)}</div>`
-            : '<div class="sub">无冻结活动快照</div>';
+            : (t.pending_snapshot
+              ? `<div class="sub">pending: v${escapeHtml(t.pending_snapshot.version)} @ ${escapeHtml(t.pending_snapshot.service_url)}</div>`
+              : '<div class="sub">无冻结活动快照</div>');
 
           const retryInfo = t.retry_attempt > 0
             ? `<div class="sub">重试第 ${t.retry_attempt} 次${t.next_retry_at ? ' · 下次 ' + escapeHtml(t.next_retry_at) : ''}</div>`
@@ -448,22 +516,20 @@
             ? `<div style="color:#fca5a5">${escapeHtml(t.last_error)}</div>`
             : `<div class="sub">${escapeHtml(t.last_sync || '-')}</div>`;
 
-          const primaryRegLabel = t.legacy_confirmation_required ? '恢复注册' : '重新注册';
           const orphanTag = t.orphan_count > 0
             ? `<div class="sub"><span class="badge err">存在 ${t.orphan_count} 项过期残留远端快照待清理</span></div>`
             : '';
           const orphanBtn = t.orphan_count > 0
             ? `<button onclick="cleanupOrphans(${idx})">清理残留快照</button>`
             : '';
-          const forceBtn = (t.has_active_snapshot || t.registered || t.legacy_registered || t.orphan_count > 0) && t.last_error
-            ? `<button class="danger" onclick="deleteNAS(${idx}, true)">强制清理</button>`
+          const forceBtn = (t.has_active_snapshot || !!t.pending_snapshot || t.orphan_count > 0) && t.last_error
+            ? `<button class="danger" onclick="deleteLumicheraService(${idx}, true)">强制清理</button>`
             : '';
 
           tr.innerHTML = `
             <td>
               <div><strong>${escapeHtml(t.name || '-')}</strong></div>
               <div><code>${escapeHtml(t.url)}</code></div>
-              ${legacyTag}
               ${orphanTag}
             </td>
             <td>
@@ -479,10 +545,10 @@
               ${errInfo}
             </td>
             <td class="row">
-              <button class="primary" ${man.valid ? '' : 'disabled'} onclick="reregisterNAS(${idx})">${primaryRegLabel}</button>
-              <button onclick="unregisterNAS(${idx})">注销</button>
+              <button class="primary" ${man.valid ? '' : 'disabled'} onclick="reregisterLumicheraService(${idx})">重新注册</button>
+              <button onclick="unregisterLumicheraService(${idx})">注销</button>
               ${orphanBtn}
-              <button class="danger" onclick="deleteNAS(${idx}, false)">删除记录</button>
+              <button class="danger" onclick="deleteLumicheraService(${idx}, false)">删除记录</button>
               ${forceBtn}
             </td>`;
           tbody.appendChild(tr);
@@ -500,10 +566,26 @@
     }
 
     async function refresh() {
+      if (serviceAction) return;
+      const revision = serviceActionRevision;
       try {
-        const st = await api('/api/state');
-        render(st);
+        const state = await api('/api/state');
+        if (revision === serviceActionRevision) render(state);
       } catch (e) {}
+    }
+
+    async function changeService(action) {
+      if (serviceAction) return;
+      serviceAction = action;
+      serviceActionRevision++;
+      renderServiceControls();
+      try {
+        await act(`/api/service/${action}`);
+      } finally {
+        serviceAction = '';
+        renderServiceControls();
+        refresh();
+      }
     }
 
     async function act(path, body = null) {
@@ -523,16 +605,22 @@
         advertise_url: document.getElementById('cfgAdv').value,
         models_config: document.getElementById('cfgModelsCfg').value,
         models_root: document.getElementById('cfgModelsRoot').value,
-        model_name: document.getElementById('cfgModel').value,
-        model_weight_sha256: document.getElementById('cfgModelSha').value,
-        model_version: document.getElementById('cfgModelVer').value,
         auto_load: document.getElementById('cfgAutoLoad').checked,
         auto_start: document.getElementById('cfgAutoStart').checked,
         torch_device: document.getElementById('cfgDevice').value,
       };
-      await act('/api/config', payload);
-      formInit = false;
-      await refresh();
+      const model = document.getElementById('cfgModel');
+      if (!model.disabled && model.value) {
+        payload.model_name = model.value;
+        payload.model_weight_sha256 = document.getElementById('cfgModelSha').value;
+        payload.model_version = document.getElementById('cfgModelVer').value;
+      }
+      try {
+        const res = await api('/api/config', 'POST', payload);
+        formInit = false;
+        if (res.state) render(res.state);
+        if (res.message) showToast(res.message);
+      } catch (e) { showToast(e.message, true); }
     }
 
     function copyOnceToken() {
@@ -560,33 +648,42 @@
     }
 
     async function loadModel() {
-      await act('/api/service/load', {
-        model_name: document.getElementById('cfgModel').value,
-        sha256: document.getElementById('cfgModelSha').value,
-        model_version: document.getElementById('cfgModelVer').value,
-      });
+      if (document.getElementById('btnLoadModel').disabled) return;
+      loadingModel = true;
+      renderModelControls();
+      try {
+        await act('/api/service/load', {
+          model_name: document.getElementById('cfgModel').value,
+          sha256: document.getElementById('cfgModelSha').value,
+          model_version: document.getElementById('cfgModelVer').value,
+          restart: modelState.service.model.status === 'ready' || !!modelState.service.model_registry_changed,
+        });
+      } finally {
+        loadingModel = false;
+        renderModelControls();
+      }
     }
 
     async function testVector() {
       await act('/api/service/test', { text: document.getElementById('testText').value });
     }
 
-    async function registerNAS() {
-      const name = document.getElementById('nasName').value;
-      const url = document.getElementById('nasUrl').value;
-      await act('/api/nas/register', { name, url });
-      document.getElementById('nasName').value = '';
-      document.getElementById('nasUrl').value = '';
+    async function registerLumicheraService() {
+      const name = document.getElementById('serviceName').value;
+      const url = document.getElementById('serviceUrl').value;
+      await act('/api/lumichera_service/register', { name, url });
+      document.getElementById('serviceName').value = '';
+      document.getElementById('serviceUrl').value = '';
     }
 
-    async function reregisterNAS(i) { await act(`/api/nas/${i}/register`); }
-    async function unregisterNAS(i) { await act(`/api/nas/${i}/unregister`); }
-    async function cleanupOrphans(i) { await act(`/api/nas/${i}/cleanup-orphans`); }
-    async function deleteNAS(i, force) {
-      if (force && !confirm('强制清理仅删除本地记录，不会清除远端 NAS 可能残留的注册，确认继续？')) return;
+    async function reregisterLumicheraService(i) { await act(`/api/lumichera_service/${i}/register`); }
+    async function unregisterLumicheraService(i) { await act(`/api/lumichera_service/${i}/unregister`); }
+    async function cleanupOrphans(i) { await act(`/api/lumichera_service/${i}/cleanup-orphans`); }
+    async function deleteLumicheraService(i, force) {
+      if (force && !confirm('强制清理仅删除本地记录，不会清除远端 lumichera_service 可能残留的注册，确认继续？')) return;
       try {
         const qs = force ? '?force=true' : '';
-        const res = await api(`/api/nas/${i}${qs}`, 'DELETE');
+        const res = await api(`/api/lumichera_service/${i}${qs}`, 'DELETE');
         if (res.state) render(res.state);
         if (res.message) showToast(res.message);
       } catch (e) { showToast(e.message, true); }

@@ -559,6 +559,18 @@ class TestExternalServiceContract(unittest.TestCase):
                 self.assertEqual(dev_err.json()["error_code"], model_registry.ERR_MODEL_DEVICE_UNAVAILABLE)
 
 
+class TestListenSocket(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows socket sharing regression")
+    def test_rejects_port_used_by_legacy_listener(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as old_listener:
+            old_listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            old_listener.bind(("127.0.0.1", 0))
+            old_listener.listen()
+            port = old_listener.getsockname()[1]
+            with self.assertRaises(OSError), ai._listen_socket("127.0.0.1", port):
+                pass
+
+
 class TestSubprocessE2E(unittest.TestCase):
     def test_check_env_without_token_succeeds(self):
         proc = subprocess.run(

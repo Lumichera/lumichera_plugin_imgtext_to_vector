@@ -6,6 +6,7 @@
 - **迁移与回滚操作手册**：[docs/migration-managed-to-external.md](./migration-managed-to-external.md)
 - **外部 API 契约**：[src/API.md](../src/API.md)
 - **独立部署指南**：[src/DEPLOYMENT.md](../src/DEPLOYMENT.md)
+- **后续变更说明**：本文档记录 2026-12-02 `external` 化改造阶段的历史实现。后续已完成旧接口与旧属性兼容清理（详见 [remove-legacy-compatibility-plan.md](./remove-legacy-compatibility-plan.md) 与 [CHANGELOG.md](../CHANGELOG.md)）：旧 `/api/nas/*` 路由已移除并返回 `404`（现行清理路由为 `/api/lumichera_service/{i}/cleanup-orphans`），旧配置键（`nas_targets`、`nas_url`）、旧身份冲突检测以及旧 `registered=true` 迁移逻辑均已删除，现行严格配置规则以 [src/DEPLOYMENT.md](../src/DEPLOYMENT.md) 为准。
 - **当前制品阶段**：**候选制品（Candidate）**
   - **本地官方 CLI 静态验包**：**通过**（`inspect` 与本地 `verify-release` 返回 `ok: true`、0 错误、0 警告，仅验证候选 ZIP 白名单、Manifest、PNG 及 V1 `artifacts/file/os/arch` 静态合规）。
   - **GitHub Release / Registry 身份验包**：**待执行**（尚未取得 GitHub Asset ID、线上 Release 附件身份清单、Registry 审批、License 确认、离线真实权重与目标 Lumichera 宿主全链路验收，不产生正式发布结论）。
@@ -21,7 +22,7 @@
 3. **Manifest 单一数据源（Fail-Closed）**：`src/manifest.json` 是注册身份、类型、版本、协议、名称（`<= 32` UTF-8 字节）、作者、描述、主页和图标（PNG `<= 1024×1024`）的唯一数据源；面板配置不可覆盖插件身份，`/icon.png` 亦不回退硬编码路径，校验失败或旧配置冲突时严格阻断注册。
 4. **可恢复的 External 服务契约**：强制全接口 Bearer 鉴权（空 Token 拒绝启动，仅 `--check-env` 例外）；`/model/status` 恒定返回四个字符串字段；模型加载失败时 HTTP 进程保持监听并返回 `failed`，修复后可通过 `POST /model/load` 恢复至 `ready`。
 5. **受控本地模型绑定与三类摘要隔离**：模型别名仅映射到受控本地目录与唯一权重文件，强制离线加载（`local_files_only=True`）；提供 `model_weight_sha256`（请求或部署配置任一侧声明）时强制绑定并在加载前后复核控制 TOCTOU，未提供时以显式未校验模式加载并标记 `sha256_verified=false`；严格隔离 `dependency_lock_sha256`、`model_weight_sha256`、`artifact_sha256`。
-6. **状态机驱动的注册协调与旧配置安全迁移**：每个 NAS 目标维护独立 `desired/current/generation/applied_generation` 与冻结快照；Token/URL/Manifest 变更严格执行 `旧 DELETE -> 新 POST`；过期 generation 的远端 POST 成功或中途被取代时自动执行补偿 `DELETE` 并在失败时持久化 `orphan_snapshots`；旧配置中的 `registered=true` 迁移后默认 `auto_restore=false` 并要求人工确认。
+6. **状态机驱动的注册协调与旧配置安全迁移（历史记录）**：每个 NAS 目标维护独立 `desired/current/generation/applied_generation` 与冻结快照；Token/URL/Manifest 变更严格执行 `旧 DELETE -> 新 POST`；过期 generation 的远端 POST 成功或中途被取代时自动执行补偿 `DELETE` 并在失败时持久化 `orphan_snapshots`；旧配置中的 `registered=true` 迁移后默认 `auto_restore=false` 并要求人工确认。（*注：此处旧配置自动迁移与 `registered=true` 兼容行为仅反映 2026-12-02 历史阶段，后续已移除；现行严格配置规则与升级说明见 [src/DEPLOYMENT.md](../src/DEPLOYMENT.md)。*）
 
 ### 1.2 范围边界
 
@@ -366,7 +367,7 @@ python .\scripts\build_candidate.py
 | 级别 | 审阅问题 | 修正方案 | 验证状态 |
 | --- | --- | --- | --- |
 | P0 | 候选资产清单使用 `assets/name` 不符合官方 V1 `release-assets.json` | [scripts/build_candidate.py](../scripts/build_candidate.py) 输出严格 V1 `schema_version=1` + `artifacts[{file, os, arch}]` 至 `dist/candidate-release-assets.json`，候选元数据拆分至 `dist/candidate-metadata.json` | **已闭环**：代码与 Python 单测通过；官方本地 CLI `verify-release` 返回 `ok: true`，无错误和警告 |
-| P0 | generation 过期且 POST 结果明确成功或未知时可能残留远端注册 | [panel/registration.go](../panel/registration.go) 统一可取消 worker context，已发出 POST 过期后对成功/取消/超时/断连等所有非本地前置错误均用冻结旧快照补偿 `DELETE`；失败时持久化 `orphan_snapshots`、保持 `unknown` 状态、阻断非强制删除并提供 `/api/nas/{i}/cleanup-orphans` | **已闭环**：Mock NAS 回归测试全部通过 |
+| P0 | generation 过期且 POST 结果明确成功或未知时可能残留远端注册 | [panel/registration.go](../panel/registration.go) 统一可取消 worker context，已发出 POST 过期后对成功/取消/超时/断连等所有非本地前置错误均用冻结旧快照补偿 `DELETE`；失败时持久化 `orphan_snapshots`、保持 `unknown` 状态、阻断非强制删除并提供 `/api/nas/{i}/cleanup-orphans`（*历史路由，现已切换为 `/api/lumichera_service/{i}/cleanup-orphans`，详见 [src/DEPLOYMENT.md](../src/DEPLOYMENT.md) 与 [CHANGELOG.md](../CHANGELOG.md)*） | **已闭环**：Mock NAS 回归测试全部通过 |
 | 中 | `/api/state` 暴露完整 Bearer Token 且非回环无鉴权 | [panel/config.go](../panel/config.go) 改为 `has_token`/`token_masked`，轮换一次性返回 `token_once`；[main.go](../main.go) 非回环监听强制 `--panel-auth-token`；[panel/server.go](../panel/server.go) 拦截 `/api/*` | **已闭环**：`TestStateMasksBearerTokenAndPanelAuthEnforced` 通过 |
 | 中 | Manifest `name` 按字符数而非 UTF-8 字节数校验 | [panel/manifest.go](../panel/manifest.go)、[panel/nas.go](../panel/nas.go)、[scripts/build_candidate.py](../scripts/build_candidate.py)、[src/test_manifest.py](../src/test_manifest.py) 统一按 `<= 32` UTF-8 字节校验 | **已闭环**：Go 与 Python 边界测试通过 |
 | 中 | PNG 图标未限制 `1024×1024` 尺寸上限 | Go（`png.DecodeConfig`）与 Python（IHDR 解析）统一校验 `1..1024` 宽高 | **已闭环**：Go 与 Python 超尺寸 PNG 测试通过 |

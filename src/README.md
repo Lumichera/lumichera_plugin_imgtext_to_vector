@@ -1,6 +1,6 @@
 # 图文转向量（`lumichera_plugin_imgtext_to_vector`）External 登记包
 
-本包为 Lumichera / Lumichera NAS 的最小 `external` 登记包，仅声明扩展身份与部署说明，不包含 Python/Go 源码、运行环境、模型权重或任何运行凭据。
+本包为 Lumichera / `lumichera_service` 的最小 `external` 登记包，仅声明扩展身份与部署说明，不包含 Python/Go 源码、运行环境、模型权重或任何运行凭据。
 
 ## 插件身份（唯一数据源：`manifest.json`）
 

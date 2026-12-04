@@ -1,9 +1,11 @@
 package panel
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -12,11 +14,7 @@ import (
 	"sync"
 )
 
-var SupportedModels = []string{
-	"chinese-clip-vit-base-patch16",
-	"chinese-clip-vit-large-patch14",
-	"chinese-clip-vit-huge-patch14",
-}
+const defaultModelAlias ModelAlias = "chinese-clip-vit-base-patch16"
 
 var ValidTorchDevices = map[string]bool{
 	"auto":  true,
@@ -27,7 +25,7 @@ var ValidTorchDevices = map[string]bool{
 	"cu129": true,
 }
 
-// DesiredState represents operator intent for a NAS registration target.
+// DesiredState represents operator intent for a lumichera_service registration target.
 type DesiredState string
 
 const (
@@ -35,7 +33,7 @@ const (
 	DesiredUnregistered DesiredState = "unregistered"
 )
 
-// CurrentState represents the panel's last observed/applied local state (never equated to live NAS state).
+// CurrentState represents the panel's last observed/applied local state (never equated to live lumichera_service state).
 type CurrentState string
 
 const (
@@ -49,18 +47,18 @@ const (
 
 // RegistrationSnapshot freezes the exact tuple used for a successful or pending registration.
 type RegistrationSnapshot struct {
-	NASURL          string `json:"nas_url"`
-	ServiceURL      string `json:"service_url"`
-	Token           string `json:"token"`
-	ID              string `json:"id"`
-	Name            string `json:"name"`
-	Type            string `json:"type"`
-	Version         string `json:"version"`
-	ProtocolVersion string `json:"protocol_version"`
-	Author          string `json:"author"`
-	Description     string `json:"description"`
-	Homepage        string `json:"homepage"`
-	IconSHA256      string `json:"icon_sha256"`
+	LumicheraServiceURL string `json:"lumichera_service_url"`
+	ServiceURL          string `json:"service_url"`
+	Token               string `json:"token"`
+	ID                  string `json:"id"`
+	Name                string `json:"name"`
+	Type                string `json:"type"`
+	Version             string `json:"version"`
+	ProtocolVersion     string `json:"protocol_version"`
+	Author              string `json:"author"`
+	Description         string `json:"description"`
+	Homepage            string `json:"homepage"`
+	IconSHA256          string `json:"icon_sha256"`
 }
 
 func (s *RegistrationSnapshot) Clone() *RegistrationSnapshot {
@@ -75,7 +73,7 @@ func (s *RegistrationSnapshot) SameBinding(other *RegistrationSnapshot) bool {
 	if s == nil || other == nil {
 		return s == other
 	}
-	return s.NASURL == other.NASURL &&
+	return s.LumicheraServiceURL == other.LumicheraServiceURL &&
 		s.ServiceURL == other.ServiceURL &&
 		s.Token == other.Token &&
 		s.ID == other.ID &&
@@ -119,28 +117,25 @@ func (o OrphanSnapshot) Clone() OrphanSnapshot {
 	return o
 }
 
-// NASTarget persists the per-target external registration state machine.
-type NASTarget struct {
-	Name                       string                `json:"name"`
-	URL                        string                `json:"url"`
-	Registered                 bool                  `json:"registered"`
-	LegacyRegistered           bool                  `json:"legacy_registered,omitempty"`
-	AutoRestore                bool                  `json:"auto_restore"`
-	LegacyConfirmationRequired bool                  `json:"legacy_confirmation_required"`
-	DesiredState               DesiredState          `json:"desired_state"`
-	CurrentState               CurrentState          `json:"current_state"`
-	Generation                 int64                 `json:"generation"`
-	AppliedGeneration          int64                 `json:"applied_generation"`
-	ActiveSnapshot             *RegistrationSnapshot `json:"active_snapshot,omitempty"`
-	PendingSnapshot            *RegistrationSnapshot `json:"pending_snapshot,omitempty"`
-	OrphanSnapshots            []OrphanSnapshot      `json:"orphan_snapshots,omitempty"`
-	RetryAttempt               int                   `json:"retry_attempt"`
-	NextRetryAt                string                `json:"next_retry_at"`
-	LastError                  string                `json:"last_error"`
-	LastSync                   string                `json:"last_sync"`
+// LumicheraServiceTarget persists the per-target external registration state machine.
+type LumicheraServiceTarget struct {
+	Name              string                `json:"name"`
+	URL               string                `json:"url"`
+	AutoRestore       bool                  `json:"auto_restore"`
+	DesiredState      DesiredState          `json:"desired_state"`
+	CurrentState      CurrentState          `json:"current_state"`
+	Generation        int64                 `json:"generation"`
+	AppliedGeneration int64                 `json:"applied_generation"`
+	ActiveSnapshot    *RegistrationSnapshot `json:"active_snapshot,omitempty"`
+	PendingSnapshot   *RegistrationSnapshot `json:"pending_snapshot,omitempty"`
+	OrphanSnapshots   []OrphanSnapshot      `json:"orphan_snapshots,omitempty"`
+	RetryAttempt      int                   `json:"retry_attempt"`
+	NextRetryAt       string                `json:"next_retry_at"`
+	LastError         string                `json:"last_error"`
+	LastSync          string                `json:"last_sync"`
 }
 
-func (t NASTarget) Clone() NASTarget {
+func (t LumicheraServiceTarget) Clone() LumicheraServiceTarget {
 	t.ActiveSnapshot = t.ActiveSnapshot.Clone()
 	t.PendingSnapshot = t.PendingSnapshot.Clone()
 	if len(t.OrphanSnapshots) > 0 {
@@ -157,14 +152,14 @@ func (t NASTarget) Clone() NASTarget {
 
 // RedactedSnapshot omits the secret token for safe API/UI rendering.
 type RedactedSnapshot struct {
-	NASURL          string `json:"nas_url"`
-	ServiceURL      string `json:"service_url"`
-	ID              string `json:"id"`
-	Name            string `json:"name"`
-	Type            string `json:"type"`
-	Version         string `json:"version"`
-	ProtocolVersion string `json:"protocol_version"`
-	IconSHA256      string `json:"icon_sha256"`
+	LumicheraServiceURL string `json:"lumichera_service_url"`
+	ServiceURL          string `json:"service_url"`
+	ID                  string `json:"id"`
+	Name                string `json:"name"`
+	Type                string `json:"type"`
+	Version             string `json:"version"`
+	ProtocolVersion     string `json:"protocol_version"`
+	IconSHA256          string `json:"icon_sha256"`
 }
 
 func redactSnapshot(s *RegistrationSnapshot) *RedactedSnapshot {
@@ -172,14 +167,14 @@ func redactSnapshot(s *RegistrationSnapshot) *RedactedSnapshot {
 		return nil
 	}
 	return &RedactedSnapshot{
-		NASURL:          s.NASURL,
-		ServiceURL:      s.ServiceURL,
-		ID:              s.ID,
-		Name:            s.Name,
-		Type:            s.Type,
-		Version:         s.Version,
-		ProtocolVersion: s.ProtocolVersion,
-		IconSHA256:      s.IconSHA256,
+		LumicheraServiceURL: s.LumicheraServiceURL,
+		ServiceURL:          s.ServiceURL,
+		ID:                  s.ID,
+		Name:                s.Name,
+		Type:                s.Type,
+		Version:             s.Version,
+		ProtocolVersion:     s.ProtocolVersion,
+		IconSHA256:          s.IconSHA256,
 	}
 }
 
@@ -191,65 +186,62 @@ type OrphanSnapshotView struct {
 	RecordedAt string            `json:"recorded_at"`
 }
 
-// NASTargetView is the sanitized representation returned in /api/state.
-type NASTargetView struct {
-	Name                       string               `json:"name"`
-	URL                        string               `json:"url"`
-	Registered                 bool                 `json:"registered"`
-	LegacyRegistered           bool                 `json:"legacy_registered"`
-	AutoRestore                bool                 `json:"auto_restore"`
-	LegacyConfirmationRequired bool                 `json:"legacy_confirmation_required"`
-	DesiredState               DesiredState         `json:"desired_state"`
-	CurrentState               CurrentState         `json:"current_state"`
-	Generation                 int64                `json:"generation"`
-	AppliedGeneration          int64                `json:"applied_generation"`
-	HasActiveSnapshot          bool                 `json:"has_active_snapshot"`
-	ActiveSnapshot             *RedactedSnapshot    `json:"active_snapshot,omitempty"`
-	PendingSnapshot            *RedactedSnapshot    `json:"pending_snapshot,omitempty"`
-	OrphanCount                int                  `json:"orphan_count"`
-	OrphanSnapshots            []OrphanSnapshotView `json:"orphan_snapshots,omitempty"`
-	RetryAttempt               int                  `json:"retry_attempt"`
-	NextRetryAt                string               `json:"next_retry_at"`
-	LastError                  string               `json:"last_error"`
-	LastSync                   string               `json:"last_sync"`
+// LumicheraServiceTargetView is the sanitized representation returned in /api/state.
+type LumicheraServiceTargetView struct {
+	Name              string               `json:"name"`
+	URL               string               `json:"url"`
+	AutoRestore       bool                 `json:"auto_restore"`
+	DesiredState      DesiredState         `json:"desired_state"`
+	CurrentState      CurrentState         `json:"current_state"`
+	Generation        int64                `json:"generation"`
+	AppliedGeneration int64                `json:"applied_generation"`
+	HasActiveSnapshot bool                 `json:"has_active_snapshot"`
+	ActiveSnapshot    *RedactedSnapshot    `json:"active_snapshot,omitempty"`
+	PendingSnapshot   *RedactedSnapshot    `json:"pending_snapshot,omitempty"`
+	OrphanCount       int                  `json:"orphan_count"`
+	OrphanSnapshots   []OrphanSnapshotView `json:"orphan_snapshots,omitempty"`
+	RetryAttempt      int                  `json:"retry_attempt"`
+	NextRetryAt       string               `json:"next_retry_at"`
+	LastError         string               `json:"last_error"`
+	LastSync          string               `json:"last_sync"`
 }
 
 // Config holds deployment-only parameters for the local management panel.
 // Plugin identity (id/name/type/version/protocol/author/description/homepage/icon)
 // comes strictly from manifest.json and is NOT configurable here.
 type Config struct {
-	PythonPath        string      `json:"python_path"`
-	EntryScript       string      `json:"entry_script"` // bootstrap.py | ai.py
-	ServiceHost       string      `json:"service_host"`
-	ServicePort       int         `json:"service_port"` // 0 = auto
-	AdvertiseURL      string      `json:"advertise_url"`
-	Token             string      `json:"token"`
-	ModelName         string      `json:"model_name"`
-	ModelsConfig      string      `json:"models_config"`
-	ModelsRoot        string      `json:"models_root"`
-	ModelWeightSHA256 string      `json:"model_weight_sha256"`
-	ModelVersion      string      `json:"model_version"`
-	AutoLoad          bool        `json:"auto_load"`
-	AutoStart         bool        `json:"auto_start"`
-	TorchDevice       string      `json:"torch_device"`
-	NASTargets        []NASTarget `json:"nas_targets"`
+	PythonPath              string                   `json:"python_path"`
+	EntryScript             string                   `json:"entry_script"` // bootstrap.py | ai.py
+	ServiceHost             string                   `json:"service_host"`
+	ServicePort             int                      `json:"service_port"` // 0 = auto
+	AdvertiseURL            string                   `json:"advertise_url"`
+	Token                   string                   `json:"token"`
+	ModelName               ModelAlias               `json:"model_name"`
+	ModelsConfig            string                   `json:"models_config"`
+	ModelsRoot              string                   `json:"models_root"`
+	ModelWeightSHA256       string                   `json:"model_weight_sha256"`
+	ModelVersion            string                   `json:"model_version"`
+	AutoLoad                bool                     `json:"auto_load"`
+	AutoStart               bool                     `json:"auto_start"`
+	TorchDevice             string                   `json:"torch_device"`
+	LumicheraServiceTargets []LumicheraServiceTarget `json:"lumichera_service_targets"`
 }
 
 // DefaultConfig returns deployment-only defaults.
 func DefaultConfig() Config {
 	tok, _ := GenerateToken()
 	return Config{
-		PythonPath:   "python",
-		EntryScript:  "bootstrap.py",
-		ServiceHost:  "127.0.0.1",
-		ServicePort:  18080,
-		Token:        tok,
-		ModelName:    SupportedModels[0],
-		ModelsConfig: "models.json",
-		AutoLoad:     true,
-		AutoStart:    false,
-		TorchDevice:  "auto",
-		NASTargets:   []NASTarget{},
+		PythonPath:              "python",
+		EntryScript:             "bootstrap.py",
+		ServiceHost:             "127.0.0.1",
+		ServicePort:             18080,
+		Token:                   tok,
+		ModelName:               defaultModelAlias,
+		ModelsConfig:            "models.json",
+		AutoLoad:                true,
+		AutoStart:               false,
+		TorchDevice:             "auto",
+		LumicheraServiceTargets: []LumicheraServiceTarget{},
 	}
 }
 
@@ -289,7 +281,7 @@ func (c *Config) Normalize() error {
 		}
 		c.Token = tok
 	}
-	c.ModelName = strings.TrimSpace(c.ModelName)
+	c.ModelName = ModelAlias(strings.TrimSpace(string(c.ModelName)))
 	c.ModelsConfig = strings.TrimSpace(c.ModelsConfig)
 	c.ModelsRoot = strings.TrimSpace(c.ModelsRoot)
 	c.ModelWeightSHA256 = strings.ToLower(strings.TrimSpace(c.ModelWeightSHA256))
@@ -301,16 +293,16 @@ func (c *Config) Normalize() error {
 	if !ValidTorchDevices[c.TorchDevice] {
 		return fmt.Errorf("invalid torch_device %q", c.TorchDevice)
 	}
-	if c.NASTargets == nil {
-		c.NASTargets = []NASTarget{}
+	if c.LumicheraServiceTargets == nil {
+		c.LumicheraServiceTargets = []LumicheraServiceTarget{}
 	}
-	for i := range c.NASTargets {
-		normalizeNASTarget(&c.NASTargets[i])
+	for i := range c.LumicheraServiceTargets {
+		normalizeLumicheraServiceTarget(&c.LumicheraServiceTargets[i])
 	}
 	return nil
 }
 
-func normalizeNASTarget(t *NASTarget) {
+func normalizeLumicheraServiceTarget(t *LumicheraServiceTarget) {
 	t.Name = strings.TrimSpace(t.Name)
 	if norm, err := NormalizeHTTPURL(t.URL); err == nil {
 		t.URL = norm
@@ -318,22 +310,10 @@ func normalizeNASTarget(t *NASTarget) {
 		t.URL = strings.TrimRight(strings.TrimSpace(t.URL), "/")
 	}
 
-	// Legacy migration rule (Section 2.5):
-	// Old config records with registered=true and no state machine metadata MUST NOT
-	// enable auto_restore automatically; preserve original value for display and require confirmation.
-	if t.DesiredState == "" && t.CurrentState == "" && t.Generation == 0 {
-		if t.Registered {
-			t.LegacyRegistered = true
-			t.AutoRestore = false
-			t.LegacyConfirmationRequired = true
-			t.DesiredState = DesiredUnregistered
-			t.CurrentState = CurrentUnknown
-		} else {
-			t.AutoRestore = false
-			t.LegacyConfirmationRequired = false
-			t.DesiredState = DesiredUnregistered
-			t.CurrentState = CurrentUnregistered
-		}
+	if t.DesiredState == "" && t.CurrentState == "" && t.Generation == 0 &&
+		t.ActiveSnapshot == nil && len(t.OrphanSnapshots) == 0 {
+		t.DesiredState = DesiredUnregistered
+		t.CurrentState = CurrentUnregistered
 		return
 	}
 
@@ -345,10 +325,7 @@ func normalizeNASTarget(t *NASTarget) {
 	default:
 		t.CurrentState = CurrentUnknown
 	}
-	if t.LegacyConfirmationRequired {
-		t.AutoRestore = false
-	}
-	if len(t.OrphanSnapshots) > 0 && t.CurrentState == CurrentUnregistered {
+	if (t.ActiveSnapshot != nil || len(t.OrphanSnapshots) > 0) && t.CurrentState == CurrentUnregistered {
 		t.CurrentState = CurrentUnknown
 	}
 }
@@ -369,7 +346,7 @@ func (c Config) LocalServiceURL(actualPort int) string {
 	return "http://" + net.JoinHostPort(strings.Trim(h, "[]"), strconv.Itoa(port))
 }
 
-// EffectiveAdvertiseURL returns the external service URL registered with NAS.
+// EffectiveAdvertiseURL returns the external service URL registered with lumichera_service.
 func (c Config) EffectiveAdvertiseURL(actualPort int) string {
 	if strings.TrimSpace(c.AdvertiseURL) != "" {
 		return strings.TrimRight(strings.TrimSpace(c.AdvertiseURL), "/")
@@ -391,27 +368,27 @@ func MaskToken(tok string) string {
 
 // ConfigView is the sanitized config returned by /api/state (never exposes full Bearer Token).
 type ConfigView struct {
-	PythonPath        string          `json:"python_path"`
-	EntryScript       string          `json:"entry_script"`
-	ServiceHost       string          `json:"service_host"`
-	ServicePort       int             `json:"service_port"`
-	AdvertiseURL      string          `json:"advertise_url"`
-	HasToken          bool            `json:"has_token"`
-	TokenMasked       string          `json:"token_masked"`
-	ModelName         string          `json:"model_name"`
-	ModelsConfig      string          `json:"models_config"`
-	ModelsRoot        string          `json:"models_root"`
-	ModelWeightSHA256 string          `json:"model_weight_sha256"`
-	ModelVersion      string          `json:"model_version"`
-	AutoLoad          bool            `json:"auto_load"`
-	AutoStart         bool            `json:"auto_start"`
-	TorchDevice       string          `json:"torch_device"`
-	NASTargets        []NASTargetView `json:"nas_targets"`
+	PythonPath              string                       `json:"python_path"`
+	EntryScript             string                       `json:"entry_script"`
+	ServiceHost             string                       `json:"service_host"`
+	ServicePort             int                          `json:"service_port"`
+	AdvertiseURL            string                       `json:"advertise_url"`
+	HasToken                bool                         `json:"has_token"`
+	TokenMasked             string                       `json:"token_masked"`
+	ModelName               ModelAlias                   `json:"model_name"`
+	ModelsConfig            string                       `json:"models_config"`
+	ModelsRoot              string                       `json:"models_root"`
+	ModelWeightSHA256       string                       `json:"model_weight_sha256"`
+	ModelVersion            string                       `json:"model_version"`
+	AutoLoad                bool                         `json:"auto_load"`
+	AutoStart               bool                         `json:"auto_start"`
+	TorchDevice             string                       `json:"torch_device"`
+	LumicheraServiceTargets []LumicheraServiceTargetView `json:"lumichera_service_targets"`
 }
 
 func (c Config) View() ConfigView {
-	targets := make([]NASTargetView, len(c.NASTargets))
-	for i, t := range c.NASTargets {
+	targets := make([]LumicheraServiceTargetView, len(c.LumicheraServiceTargets))
+	for i, t := range c.LumicheraServiceTargets {
 		var orphans []OrphanSnapshotView
 		if len(t.OrphanSnapshots) > 0 {
 			orphans = make([]OrphanSnapshotView, len(t.OrphanSnapshots))
@@ -424,54 +401,50 @@ func (c Config) View() ConfigView {
 				}
 			}
 		}
-		targets[i] = NASTargetView{
-			Name:                       t.Name,
-			URL:                        t.URL,
-			Registered:                 t.Registered,
-			LegacyRegistered:           t.LegacyRegistered,
-			AutoRestore:                t.AutoRestore,
-			LegacyConfirmationRequired: t.LegacyConfirmationRequired,
-			DesiredState:               t.DesiredState,
-			CurrentState:               t.CurrentState,
-			Generation:                 t.Generation,
-			AppliedGeneration:          t.AppliedGeneration,
-			HasActiveSnapshot:          t.ActiveSnapshot != nil,
-			ActiveSnapshot:             redactSnapshot(t.ActiveSnapshot),
-			PendingSnapshot:            redactSnapshot(t.PendingSnapshot),
-			OrphanCount:                len(t.OrphanSnapshots),
-			OrphanSnapshots:            orphans,
-			RetryAttempt:               t.RetryAttempt,
-			NextRetryAt:                t.NextRetryAt,
-			LastError:                  t.LastError,
-			LastSync:                   t.LastSync,
+		targets[i] = LumicheraServiceTargetView{
+			Name:              t.Name,
+			URL:               t.URL,
+			AutoRestore:       t.AutoRestore,
+			DesiredState:      t.DesiredState,
+			CurrentState:      t.CurrentState,
+			Generation:        t.Generation,
+			AppliedGeneration: t.AppliedGeneration,
+			HasActiveSnapshot: t.ActiveSnapshot != nil,
+			ActiveSnapshot:    redactSnapshot(t.ActiveSnapshot),
+			PendingSnapshot:   redactSnapshot(t.PendingSnapshot),
+			OrphanCount:       len(t.OrphanSnapshots),
+			OrphanSnapshots:   orphans,
+			RetryAttempt:      t.RetryAttempt,
+			NextRetryAt:       t.NextRetryAt,
+			LastError:         t.LastError,
+			LastSync:          t.LastSync,
 		}
 	}
 	return ConfigView{
-		PythonPath:        c.PythonPath,
-		EntryScript:       c.EntryScript,
-		ServiceHost:       c.ServiceHost,
-		ServicePort:       c.ServicePort,
-		AdvertiseURL:      c.AdvertiseURL,
-		HasToken:          strings.TrimSpace(c.Token) != "",
-		TokenMasked:       MaskToken(c.Token),
-		ModelName:         c.ModelName,
-		ModelsConfig:      c.ModelsConfig,
-		ModelsRoot:        c.ModelsRoot,
-		ModelWeightSHA256: c.ModelWeightSHA256,
-		ModelVersion:      c.ModelVersion,
-		AutoLoad:          c.AutoLoad,
-		AutoStart:         c.AutoStart,
-		TorchDevice:       c.TorchDevice,
-		NASTargets:        targets,
+		PythonPath:              c.PythonPath,
+		EntryScript:             c.EntryScript,
+		ServiceHost:             c.ServiceHost,
+		ServicePort:             c.ServicePort,
+		AdvertiseURL:            c.AdvertiseURL,
+		HasToken:                strings.TrimSpace(c.Token) != "",
+		TokenMasked:             MaskToken(c.Token),
+		ModelName:               c.ModelName,
+		ModelsConfig:            c.ModelsConfig,
+		ModelsRoot:              c.ModelsRoot,
+		ModelWeightSHA256:       c.ModelWeightSHA256,
+		ModelVersion:            c.ModelVersion,
+		AutoLoad:                c.AutoLoad,
+		AutoStart:               c.AutoStart,
+		TorchDevice:             c.TorchDevice,
+		LumicheraServiceTargets: targets,
 	}
 }
 
 // ConfigStore is a thread-safe JSON config store.
 type ConfigStore struct {
-	mu             sync.RWMutex
-	path           string
-	cfg            Config
-	legacyIdentity LegacyIdentityFields
+	mu   sync.RWMutex
+	path string
+	cfg  Config
 }
 
 func OpenConfigStore(path string) (*ConfigStore, error) {
@@ -493,26 +466,17 @@ func OpenConfigStore(path string) (*ConfigStore, error) {
 		return nil, err
 	}
 
-	// Capture any legacy identity override fields solely for fail-closed conflict detection against manifest.json.
-	var legacy struct {
-		PluginID    string `json:"plugin_id"`
-		PluginName  string `json:"plugin_name"`
-		Description string `json:"description"`
-		Author      string `json:"author"`
-		Homepage    string `json:"homepage"`
-	}
-	_ = json.Unmarshal(data, &legacy)
-	s.legacyIdentity = LegacyIdentityFields{
-		PluginID:    legacy.PluginID,
-		PluginName:  legacy.PluginName,
-		Description: legacy.Description,
-		Author:      legacy.Author,
-		Homepage:    legacy.Homepage,
-	}
-
 	var loaded Config
-	if err := json.Unmarshal(data, &loaded); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&loaded); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		if err == nil {
+			return nil, fmt.Errorf("parse config %s: unexpected trailing JSON value", path)
+		}
+		return nil, fmt.Errorf("parse config %s: trailing data: %w", path, err)
 	}
 	if err := loaded.Normalize(); err != nil {
 		return nil, err
@@ -523,12 +487,6 @@ func OpenConfigStore(path string) (*ConfigStore, error) {
 
 func (s *ConfigStore) Path() string {
 	return s.path
-}
-
-func (s *ConfigStore) LegacyIdentity() LegacyIdentityFields {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.legacyIdentity
 }
 
 func (s *ConfigStore) Get() Config {
@@ -556,9 +514,9 @@ func (s *ConfigStore) Update(fn func(*Config) error) (Config, error) {
 
 func cloneConfig(c Config) Config {
 	cp := c
-	cp.NASTargets = make([]NASTarget, len(c.NASTargets))
-	for i, t := range c.NASTargets {
-		cp.NASTargets[i] = t.Clone()
+	cp.LumicheraServiceTargets = make([]LumicheraServiceTarget, len(c.LumicheraServiceTargets))
+	for i, t := range c.LumicheraServiceTargets {
+		cp.LumicheraServiceTargets[i] = t.Clone()
 	}
 	return cp
 }

@@ -30,10 +30,10 @@ func GenerateToken() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// EncryptHybrid 对齐 Lumichera NAS 新版混合加密协议（src/utils/encrypt/hybrid.go）：
+// EncryptHybrid 对齐 lumichera_service 新版混合加密协议（src/utils/encrypt/hybrid.go）：
 // - 随机生成 16 字节 AES-128 密钥
 // - 使用 AES-128-CBC + PKCS7（IV = aesKey）加密明文并标准 Base64
-// - 使用 NAS 公钥以 RSA-OAEP(SHA-256) 加密 aesKey 并标准 Base64
+// - 使用 lumichera_service 公钥以 RSA-OAEP(SHA-256) 加密 aesKey 并标准 Base64
 // - 拼接为 "<keyB64>.<dataB64>"
 func EncryptHybrid(plain, pubPEM []byte) (string, error) {
 	if len(plain) == 0 {
@@ -65,7 +65,7 @@ func EncryptHybrid(plain, pubPEM []byte) (string, error) {
 	return base64.StdEncoding.EncodeToString(wrappedKey) + "." + base64.StdEncoding.EncodeToString(encrypted), nil
 }
 
-// DecryptHybrid 解密 EncryptHybrid 生成的信封（用于单元测试校验与 NAS 完全互操作）。
+// DecryptHybrid 解密 EncryptHybrid 生成的信封（用于单元测试校验与 lumichera_service 完全互操作）。
 func DecryptHybrid(info string, privPEM []byte) ([]byte, error) {
 	keyB64, dataB64, ok := strings.Cut(strings.TrimSpace(info), ".")
 	if !ok || keyB64 == "" || dataB64 == "" {

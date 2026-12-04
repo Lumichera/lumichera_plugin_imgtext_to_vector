@@ -17,22 +17,22 @@ import (
 	"time"
 )
 
-type recordedNASCall struct {
+type recordedLumicheraServiceCall struct {
 	Method  string
 	Payload ExternalRegisterRequest
 }
 
-type mockNASHarness struct {
+type mockLumicheraServiceHarness struct {
 	server  *httptest.Server
 	mu      sync.Mutex
-	calls   []recordedNASCall
+	calls   []recordedLumicheraServiceCall
 	handler func(method string, payload ExternalRegisterRequest) (int, string)
 }
 
-func newMockNASHarness(t *testing.T, handler func(method string, payload ExternalRegisterRequest) (int, string)) *mockNASHarness {
+func newMockLumicheraServiceHarness(t *testing.T, handler func(method string, payload ExternalRegisterRequest) (int, string)) *mockLumicheraServiceHarness {
 	t.Helper()
 	priv, pub := testRSAKeys(t)
-	h := &mockNASHarness{handler: handler}
+	h := &mockLumicheraServiceHarness{handler: handler}
 	h.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/config/rsa/publickey":
@@ -51,7 +51,7 @@ func newMockNASHarness(t *testing.T, handler func(method string, payload Externa
 				return
 			}
 			h.mu.Lock()
-			h.calls = append(h.calls, recordedNASCall{Method: r.Method, Payload: p})
+			h.calls = append(h.calls, recordedLumicheraServiceCall{Method: r.Method, Payload: p})
 			fn := h.handler
 			h.mu.Unlock()
 			status := http.StatusOK
@@ -69,40 +69,41 @@ func newMockNASHarness(t *testing.T, handler func(method string, payload Externa
 	return h
 }
 
-func (h *mockNASHarness) Calls() []recordedNASCall {
+func (h *mockLumicheraServiceHarness) Calls() []recordedLumicheraServiceCall {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	out := make([]recordedNASCall, len(h.calls))
+	out := make([]recordedLumicheraServiceCall, len(h.calls))
 	copy(out, h.calls)
 	return out
 }
 
-func (h *mockNASHarness) SetHandler(fn func(method string, payload ExternalRegisterRequest) (int, string)) {
+func (h *mockLumicheraServiceHarness) SetHandler(fn func(method string, payload ExternalRegisterRequest) (int, string)) {
 	h.mu.Lock()
 	h.handler = fn
 	h.mu.Unlock()
 }
 
-func TestLegacyRegisteredTrueMigrationDoesNotAutoRestore(t *testing.T) {
+func TestUnregisterUsesSavedSnapshotOnlyAndAutoRestoreRespectsState(t *testing.T) {
 	pkgDir := writeValidTestPackage(t, validExternalManifestJSON)
-	nas := newMockNASHarness(t, nil)
+	svc := newMockLumicheraServiceHarness(t, nil)
 
 	cfgPath := filepath.Join(t.TempDir(), "panel-config.json")
-	legacy := `{
+	rawCfg := `{
 		"service_host": "127.0.0.1",
 		"service_port": 18080,
-		"token": "tok-old",
-		"nas_targets": [
+		"advertise_url": "http://192.168.1.99:18080",
+		"token": "tok-current-new",
+		"lumichera_service_targets": [
 			{
-				"name": "旧NAS",
-				"url": "` + nas.server.URL + `",
-				"registered": true,
-				"last_sync": "2026-11-25T12:00:00+08:00",
-				"last_error": ""
+				"name": "未注册目标",
+				"url": "` + svc.server.URL + `",
+				"auto_restore": false,
+				"desired_state": "unregistered",
+				"current_state": "unregistered"
 			}
 		]
 	}`
-	if err := os.WriteFile(cfgPath, []byte(legacy), 0o600); err != nil {
+	if err := os.WriteFile(cfgPath, []byte(rawCfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -110,41 +111,79 @@ func TestLegacyRegisteredTrueMigrationDoesNotAutoRestore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	target := store.Get().NASTargets[0]
-	if !target.Registered || !target.LegacyRegistered {
-		t.Fatalf("legacy registered display value must be preserved: %+v", target)
-	}
-	if target.AutoRestore {
-		t.Fatalf("legacy registered=true must set auto_restore=false")
-	}
-	if !target.LegacyConfirmationRequired {
-		t.Fatalf("legacy registered=true must set legacy_confirmation_required=true")
-	}
+	svcCli := NewLumicheraServiceClient()
+	svcCli.HTTP = svc.server.Client()
+	reg := NewRegistrationManager(store, NewServiceManager(store, pkgDir), svcCli, pkgDir)
 
-	nasCli := NewNASClient()
-	nasCli.HTTP = nas.server.Client()
-	reg := NewRegistrationManager(store, NewServiceManager(store, pkgDir), nasCli, pkgDir)
-
-	// Service startup MUST NOT auto-register unconfirmed legacy target
+	// 1. Target with auto_restore=false / desired_state=unregistered MUST NOT auto-register on start
 	reg.OnServiceStarted()
 	reg.Wait()
-	if len(nas.Calls()) != 0 {
-		t.Fatalf("unconfirmed legacy target must not auto-register, got %d calls", len(nas.Calls()))
+	if len(svc.Calls()) != 0 {
+		t.Fatalf("auto_restore=false target must not auto-register, got %d calls", len(svc.Calls()))
 	}
 
-	// Operator explicitly confirms via RegisterTarget -> now registers and enables auto_restore
+	// 2. Unregister with no saved snapshots MUST NOT synthesize a DELETE from current config/manifest
+	if err := reg.UnregisterTarget(context.Background(), 0); err != nil {
+		t.Fatalf("UnregisterTarget without snapshot: %v", err)
+	}
+	if len(svc.Calls()) != 0 {
+		t.Fatalf("unregister without saved snapshots must not send DELETE, got %+v", svc.Calls())
+	}
+	afterNoSnap := store.Get().LumicheraServiceTargets[0]
+	if afterNoSnap.CurrentState != CurrentUnregistered || afterNoSnap.DesiredState != DesiredUnregistered || afterNoSnap.AutoRestore {
+		t.Fatalf("expected clean unregistered target, got %+v", afterNoSnap)
+	}
+
+	// 3. Target with frozen active_snapshot MUST send DELETE using the historical snapshot binding, not mutated config
+	_, err = store.Update(func(c *Config) error {
+		c.LumicheraServiceTargets[0].AutoRestore = true
+		c.LumicheraServiceTargets[0].DesiredState = DesiredRegistered
+		c.LumicheraServiceTargets[0].CurrentState = CurrentRegistered
+		c.LumicheraServiceTargets[0].Generation = 2
+		c.LumicheraServiceTargets[0].AppliedGeneration = 2
+		c.LumicheraServiceTargets[0].ActiveSnapshot = &RegistrationSnapshot{
+			LumicheraServiceURL: svc.server.URL,
+			ServiceURL:          "http://192.168.1.10:18080",
+			Token:               "tok-historical-frozen",
+			ID:                  DefaultPluginID,
+			Name:                "图文转向量",
+			Type:                ExpandPluginType,
+			Version:             "0.9.0",
+			ProtocolVersion:     "1",
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.UnregisterTarget(context.Background(), 0); err != nil {
+		t.Fatalf("UnregisterTarget with frozen snapshot: %v", err)
+	}
+	calls := svc.Calls()
+	if len(calls) != 1 || calls[0].Method != http.MethodDelete {
+		t.Fatalf("expected single DELETE call, got %+v", calls)
+	}
+	if calls[0].Payload.Key != "tok-historical-frozen" || calls[0].Payload.URL != "http://192.168.1.10:18080" || calls[0].Payload.Version != "0.9.0" {
+		t.Fatalf("DELETE must use historical snapshot binding, got %+v", calls[0].Payload)
+	}
+	afterUnreg := store.Get().LumicheraServiceTargets[0]
+	if afterUnreg.ActiveSnapshot != nil || afterUnreg.AutoRestore || afterUnreg.CurrentState != CurrentUnregistered {
+		t.Fatalf("expected cleaned unregistered state after DELETE, got %+v", afterUnreg)
+	}
+
+	// 4. Explicit RegisterTarget registers with current config/manifest and enables auto_restore
 	if err := reg.RegisterTarget(context.Background(), 0); err != nil {
 		t.Fatalf("RegisterTarget: %v", err)
 	}
-	after := store.Get().NASTargets[0]
-	if !after.AutoRestore || after.LegacyConfirmationRequired || after.CurrentState != CurrentRegistered {
-		t.Fatalf("expected confirmed registered target, got %+v", after)
+	afterReg := store.Get().LumicheraServiceTargets[0]
+	if !afterReg.AutoRestore || afterReg.CurrentState != CurrentRegistered || afterReg.ActiveSnapshot == nil || afterReg.ActiveSnapshot.Token != "tok-current-new" {
+		t.Fatalf("expected registered target with current snapshot, got %+v", afterReg)
 	}
 }
 
 func TestTokenAndURLChangeEnforcesOldDeleteBeforeNewPost(t *testing.T) {
 	pkgDir := writeValidTestPackage(t, validExternalManifestJSON)
-	nas := newMockNASHarness(t, nil)
+	nas := newMockLumicheraServiceHarness(t, nil)
 
 	cfgPath := filepath.Join(t.TempDir(), "panel-config.json")
 	store, err := OpenConfigStore(cfgPath)
@@ -156,7 +195,7 @@ func TestTokenAndURLChangeEnforcesOldDeleteBeforeNewPost(t *testing.T) {
 		c.AdvertiseURL = "http://192.168.1.10:18080"
 		return nil
 	})
-	nasCli := NewNASClient()
+	nasCli := NewLumicheraServiceClient()
 	nasCli.HTTP = nas.server.Client()
 	reg := NewRegistrationManager(store, NewServiceManager(store, pkgDir), nasCli, pkgDir)
 	reg.BaseBackoff = 10 * time.Millisecond
@@ -189,7 +228,7 @@ func TestTokenAndURLChangeEnforcesOldDeleteBeforeNewPost(t *testing.T) {
 	if calls[1].Method != http.MethodDelete || calls[1].Payload.Key != "token-v1" || calls[1].Payload.URL != "http://192.168.1.10:18080" {
 		t.Fatalf("expected DELETE using old frozen snapshot, got %+v", calls[1])
 	}
-	if store.Get().NASTargets[0].ActiveSnapshot == nil || store.Get().NASTargets[0].ActiveSnapshot.Token != "token-v1" {
+	if store.Get().LumicheraServiceTargets[0].ActiveSnapshot == nil || store.Get().LumicheraServiceTargets[0].ActiveSnapshot.Token != "token-v1" {
 		t.Fatalf("failed old DELETE must preserve active_snapshot")
 	}
 
@@ -208,7 +247,7 @@ func TestTokenAndURLChangeEnforcesOldDeleteBeforeNewPost(t *testing.T) {
 	if calls[3].Method != http.MethodPost || calls[3].Payload.Key != "token-v2" || calls[3].Payload.URL != "http://192.168.1.20:18080" {
 		t.Fatalf("call 3 must be POST new snapshot, got %+v", calls[3])
 	}
-	tAfter := store.Get().NASTargets[0]
+	tAfter := store.Get().LumicheraServiceTargets[0]
 	if tAfter.ActiveSnapshot == nil || tAfter.ActiveSnapshot.Token != "token-v2" || tAfter.AppliedGeneration != tAfter.Generation {
 		t.Fatalf("unexpected post-rotation state: %+v", tAfter)
 	}
@@ -219,7 +258,7 @@ func TestBoundedRetryAndNonRetryableErrors(t *testing.T) {
 
 	// 1) Replayable 409/503 retries and recovers
 	var attempts atomic.Int32
-	nasRetry := newMockNASHarness(t, func(method string, _ ExternalRegisterRequest) (int, string) {
+	nasRetry := newMockLumicheraServiceHarness(t, func(method string, _ ExternalRegisterRequest) (int, string) {
 		n := attempts.Add(1)
 		if n == 1 {
 			return http.StatusConflict, `{"Code":"ErrBusy","Message":"temporary lock"}`
@@ -230,7 +269,7 @@ func TestBoundedRetryAndNonRetryableErrors(t *testing.T) {
 		return http.StatusOK, `{"ok":true}`
 	})
 	store1, _ := OpenConfigStore(filepath.Join(t.TempDir(), "c1.json"))
-	cli1 := NewNASClient()
+	cli1 := NewLumicheraServiceClient()
 	cli1.HTTP = nasRetry.server.Client()
 	reg1 := NewRegistrationManager(store1, NewServiceManager(store1, pkgDir), cli1, pkgDir)
 	reg1.MaxRetries = 4
@@ -242,18 +281,18 @@ func TestBoundedRetryAndNonRetryableErrors(t *testing.T) {
 	if attempts.Load() != 3 {
 		t.Fatalf("expected 3 attempts to recover, got %d", attempts.Load())
 	}
-	if store1.Get().NASTargets[0].CurrentState != CurrentRegistered {
-		t.Fatalf("expected registered after retry recovery, got %+v", store1.Get().NASTargets[0])
+	if store1.Get().LumicheraServiceTargets[0].CurrentState != CurrentRegistered {
+		t.Fatalf("expected registered after retry recovery, got %+v", store1.Get().LumicheraServiceTargets[0])
 	}
 
 	// 2) 401/403/mode conflict MUST NOT auto-retry
 	var noRetryAttempts atomic.Int32
-	nasAuthFail := newMockNASHarness(t, func(method string, _ ExternalRegisterRequest) (int, string) {
+	nasAuthFail := newMockLumicheraServiceHarness(t, func(method string, _ ExternalRegisterRequest) (int, string) {
 		noRetryAttempts.Add(1)
 		return http.StatusUnauthorized, `{"Code":"ErrAuth","Message":"bad token"}`
 	})
 	store2, _ := OpenConfigStore(filepath.Join(t.TempDir(), "c2.json"))
-	cli2 := NewNASClient()
+	cli2 := NewLumicheraServiceClient()
 	cli2.HTTP = nasAuthFail.server.Client()
 	reg2 := NewRegistrationManager(store2, NewServiceManager(store2, pkgDir), cli2, pkgDir)
 	reg2.MaxRetries = 4
@@ -270,7 +309,7 @@ func TestStaleGenerationResultIsDiscardedAndCompensated(t *testing.T) {
 	gate := make(chan struct{})
 	started := make(chan struct{}, 1)
 
-	nas := newMockNASHarness(t, func(method string, payload ExternalRegisterRequest) (int, string) {
+	nas := newMockLumicheraServiceHarness(t, func(method string, payload ExternalRegisterRequest) (int, string) {
 		if method == http.MethodPost && payload.Key == "tok-gen1" {
 			select {
 			case started <- struct{}{}:
@@ -285,7 +324,7 @@ func TestStaleGenerationResultIsDiscardedAndCompensated(t *testing.T) {
 		c.Token = "tok-gen1"
 		return nil
 	})
-	cli := NewNASClient()
+	cli := NewLumicheraServiceClient()
 	cli.HTTP = nas.server.Client()
 	reg := NewRegistrationManager(store, NewServiceManager(store, pkgDir), cli, pkgDir)
 
@@ -310,8 +349,8 @@ func TestStaleGenerationResultIsDiscardedAndCompensated(t *testing.T) {
 	<-doneGen1
 	reg.Wait()
 
-	finalTarget := store.Get().NASTargets[0]
-	if finalTarget.DesiredState != DesiredUnregistered || finalTarget.CurrentState != CurrentUnregistered || finalTarget.Registered {
+	finalTarget := store.Get().LumicheraServiceTargets[0]
+	if finalTarget.DesiredState != DesiredUnregistered || finalTarget.CurrentState != CurrentUnregistered || finalTarget.ActiveSnapshot != nil {
 		t.Fatalf("stale generation 1 corrupted state of generation 2: %+v", finalTarget)
 	}
 	if len(finalTarget.OrphanSnapshots) != 0 {
@@ -336,7 +375,7 @@ func TestStaleGenerationCompensatingDeleteFailurePersistsOrphan(t *testing.T) {
 	gate := make(chan struct{})
 	started := make(chan struct{}, 1)
 
-	nas := newMockNASHarness(t, func(method string, payload ExternalRegisterRequest) (int, string) {
+	nas := newMockLumicheraServiceHarness(t, func(method string, payload ExternalRegisterRequest) (int, string) {
 		if method == http.MethodPost && payload.Key == "tok-orphan" {
 			select {
 			case started <- struct{}{}:
@@ -355,7 +394,7 @@ func TestStaleGenerationCompensatingDeleteFailurePersistsOrphan(t *testing.T) {
 		c.Token = "tok-orphan"
 		return nil
 	})
-	cli := NewNASClient()
+	cli := NewLumicheraServiceClient()
 	cli.HTTP = nas.server.Client()
 	reg := NewRegistrationManager(store, NewServiceManager(store, pkgDir), cli, pkgDir)
 
@@ -380,7 +419,7 @@ func TestStaleGenerationCompensatingDeleteFailurePersistsOrphan(t *testing.T) {
 	reg.Wait()
 
 	// Compensating DELETE failed -> orphan snapshot MUST be persisted and state MUST NOT claim clean unregistered!
-	tgt := store.Get().NASTargets[0]
+	tgt := store.Get().LumicheraServiceTargets[0]
 	if len(tgt.OrphanSnapshots) != 1 || tgt.OrphanSnapshots[0].Snapshot.Token != "tok-orphan" {
 		t.Fatalf("expected persisted orphan snapshot for tok-orphan, got %+v", tgt.OrphanSnapshots)
 	}
@@ -398,7 +437,7 @@ func TestStaleGenerationCompensatingDeleteFailurePersistsOrphan(t *testing.T) {
 	if err := reg.CleanupOrphans(context.Background(), 0); err != nil {
 		t.Fatalf("CleanupOrphans: %v", err)
 	}
-	cleaned := store.Get().NASTargets[0]
+	cleaned := store.Get().LumicheraServiceTargets[0]
 	if len(cleaned.OrphanSnapshots) != 0 || cleaned.CurrentState != CurrentUnregistered {
 		t.Fatalf("expected clean unregistered state after orphan cleanup, got %+v", cleaned)
 	}
@@ -406,9 +445,9 @@ func TestStaleGenerationCompensatingDeleteFailurePersistsOrphan(t *testing.T) {
 
 func TestDeleteTargetRetainsRecordOnUnregisterFailureUnlessForced(t *testing.T) {
 	pkgDir := writeValidTestPackage(t, validExternalManifestJSON)
-	nas := newMockNASHarness(t, nil)
+	nas := newMockLumicheraServiceHarness(t, nil)
 	store, _ := OpenConfigStore(filepath.Join(t.TempDir(), "c.json"))
-	cli := NewNASClient()
+	cli := NewLumicheraServiceClient()
 	cli.HTTP = nas.server.Client()
 	reg := NewRegistrationManager(store, NewServiceManager(store, pkgDir), cli, pkgDir)
 
@@ -427,7 +466,7 @@ func TestDeleteTargetRetainsRecordOnUnregisterFailureUnlessForced(t *testing.T) 
 	if err := reg.DeleteTarget(context.Background(), 0, false); !errors.Is(err, ErrUnregisterBeforeDel) {
 		t.Fatalf("expected ErrUnregisterBeforeDel, got %v", err)
 	}
-	if len(store.Get().NASTargets) != 1 || store.Get().NASTargets[0].ActiveSnapshot == nil {
+	if len(store.Get().LumicheraServiceTargets) != 1 || store.Get().LumicheraServiceTargets[0].ActiveSnapshot == nil {
 		t.Fatalf("target and active_snapshot must be retained after failed delete")
 	}
 
@@ -435,7 +474,7 @@ func TestDeleteTargetRetainsRecordOnUnregisterFailureUnlessForced(t *testing.T) 
 	if err := reg.DeleteTarget(context.Background(), 0, true); err != nil {
 		t.Fatalf("forced delete failed: %v", err)
 	}
-	if len(store.Get().NASTargets) != 0 {
+	if len(store.Get().LumicheraServiceTargets) != 0 {
 		t.Fatalf("expected target removed after force delete")
 	}
 }
@@ -445,8 +484,8 @@ func TestShutdownUnregisterSharesUnifiedTimeoutAcrossMultipleTargets(t *testing.
 	blockCh := make(chan struct{})
 	defer close(blockCh)
 
-	makeSlowNAS := func() *mockNASHarness {
-		return newMockNASHarness(t, func(method string, _ ExternalRegisterRequest) (int, string) {
+	makeSlowNAS := func() *mockLumicheraServiceHarness {
+		return newMockLumicheraServiceHarness(t, func(method string, _ ExternalRegisterRequest) (int, string) {
 			if method == http.MethodDelete {
 				select {
 				case <-blockCh:
@@ -460,7 +499,7 @@ func TestShutdownUnregisterSharesUnifiedTimeoutAcrossMultipleTargets(t *testing.
 	nas2 := makeSlowNAS()
 
 	store, _ := OpenConfigStore(filepath.Join(t.TempDir(), "c.json"))
-	cli := NewNASClient()
+	cli := NewLumicheraServiceClient()
 	reg := NewRegistrationManager(store, NewServiceManager(store, pkgDir), cli, pkgDir)
 	reg.ShutdownTimeout = 250 * time.Millisecond
 
@@ -481,7 +520,7 @@ func TestShutdownUnregisterSharesUnifiedTimeoutAcrossMultipleTargets(t *testing.
 		t.Fatalf("shutdown unregister took %v; targets must share unified 250ms timeout concurrently", elapsed)
 	}
 	// Both targets must retain active_snapshot for retry & preserve auto_restore=true
-	for _, tgt := range store.Get().NASTargets {
+	for _, tgt := range store.Get().LumicheraServiceTargets {
 		if tgt.ActiveSnapshot == nil || !tgt.AutoRestore {
 			t.Fatalf("timed-out shutdown unregister must retain active_snapshot and auto_restore: %+v", tgt)
 		}
@@ -490,13 +529,13 @@ func TestShutdownUnregisterSharesUnifiedTimeoutAcrossMultipleTargets(t *testing.
 
 func TestPanelRestartRecoversPendingConfirmedGeneration(t *testing.T) {
 	pkgDir := writeValidTestPackage(t, validExternalManifestJSON)
-	nas := newMockNASHarness(t, func(method string, _ ExternalRegisterRequest) (int, string) {
+	nas := newMockLumicheraServiceHarness(t, func(method string, _ ExternalRegisterRequest) (int, string) {
 		return http.StatusServiceUnavailable, `{"Message":"offline initially"}`
 	})
 
 	cfgPath := filepath.Join(t.TempDir(), "panel-config.json")
 	store1, _ := OpenConfigStore(cfgPath)
-	cli := NewNASClient()
+	cli := NewLumicheraServiceClient()
 	cli.HTTP = nas.server.Client()
 	reg1 := NewRegistrationManager(store1, NewServiceManager(store1, pkgDir), cli, pkgDir)
 	reg1.MaxRetries = 1
@@ -515,7 +554,7 @@ func TestPanelRestartRecoversPendingConfirmedGeneration(t *testing.T) {
 	reg2.OnServiceStarted()
 	reg2.Wait()
 
-	recovered := store2.Get().NASTargets[0]
+	recovered := store2.Get().LumicheraServiceTargets[0]
 	if recovered.CurrentState != CurrentRegistered || recovered.AppliedGeneration != recovered.Generation {
 		t.Fatalf("expected panel restart to recover confirmed generation, got %+v", recovered)
 	}
@@ -529,7 +568,7 @@ func TestStaleGenerationTimeoutAndDisconnectTriggerCompensation(t *testing.T) {
 		releaseTimeout := make(chan struct{})
 		defer close(releaseTimeout)
 
-		nas := newMockNASHarness(t, func(method string, payload ExternalRegisterRequest) (int, string) {
+		nas := newMockLumicheraServiceHarness(t, func(method string, payload ExternalRegisterRequest) (int, string) {
 			if method == http.MethodPost && payload.Key == "tok-timeout" {
 				// Simulate NAS applying POST, then response stalling until client times out.
 				select {
@@ -545,7 +584,7 @@ func TestStaleGenerationTimeoutAndDisconnectTriggerCompensation(t *testing.T) {
 			c.Token = "tok-timeout"
 			return nil
 		})
-		cli := NewNASClient()
+		cli := NewLumicheraServiceClient()
 		cli.HTTP = nas.server.Client()
 		reg := NewRegistrationManager(store, NewServiceManager(store, pkgDir), cli, pkgDir)
 		reg.AttemptTimeout = 150 * time.Millisecond
@@ -560,10 +599,10 @@ func TestStaleGenerationTimeoutAndDisconnectTriggerCompensation(t *testing.T) {
 		// directly update generation or call UnregisterTarget after timeout? Let's advance generation
 		// via store update right before timeout so POST actually hits context.DeadlineExceeded, NOT Canceled!)
 		_, _ = store.Update(func(c *Config) error {
-			c.NASTargets[0].Generation++
-			c.NASTargets[0].DesiredState = DesiredUnregistered
-			c.NASTargets[0].AutoRestore = false
-			c.NASTargets[0].CurrentState = CurrentUnregistered
+			c.LumicheraServiceTargets[0].Generation++
+			c.LumicheraServiceTargets[0].DesiredState = DesiredUnregistered
+			c.LumicheraServiceTargets[0].AutoRestore = false
+			c.LumicheraServiceTargets[0].CurrentState = CurrentUnregistered
 			return nil
 		})
 
@@ -589,7 +628,7 @@ func TestStaleGenerationTimeoutAndDisconnectTriggerCompensation(t *testing.T) {
 		priv, pub := testRSAKeys(t)
 		var (
 			mu    sync.Mutex
-			calls []recordedNASCall
+			calls []recordedLumicheraServiceCall
 		)
 		applied := make(chan struct{}, 1)
 		dropNow := make(chan struct{})
@@ -609,7 +648,7 @@ func TestStaleGenerationTimeoutAndDisconnectTriggerCompensation(t *testing.T) {
 				var p ExternalRegisterRequest
 				_ = json.Unmarshal(plain, &p)
 				mu.Lock()
-				calls = append(calls, recordedNASCall{Method: r.Method, Payload: p})
+				calls = append(calls, recordedLumicheraServiceCall{Method: r.Method, Payload: p})
 				mu.Unlock()
 
 				if r.Method == http.MethodPost && p.Key == "tok-eof" {
@@ -639,7 +678,7 @@ func TestStaleGenerationTimeoutAndDisconnectTriggerCompensation(t *testing.T) {
 			c.Token = "tok-eof"
 			return nil
 		})
-		cli := NewNASClient()
+		cli := NewLumicheraServiceClient()
 		cli.HTTP = ts.Client()
 		reg := NewRegistrationManager(store, NewServiceManager(store, pkgDir), cli, pkgDir)
 
@@ -651,10 +690,10 @@ func TestStaleGenerationTimeoutAndDisconnectTriggerCompensation(t *testing.T) {
 		<-applied
 		// Supersede generation, then drop TCP connection so client sees network EOF error.
 		_, _ = store.Update(func(c *Config) error {
-			c.NASTargets[0].Generation++
-			c.NASTargets[0].DesiredState = DesiredUnregistered
-			c.NASTargets[0].AutoRestore = false
-			c.NASTargets[0].CurrentState = CurrentUnregistered
+			c.LumicheraServiceTargets[0].Generation++
+			c.LumicheraServiceTargets[0].DesiredState = DesiredUnregistered
+			c.LumicheraServiceTargets[0].AutoRestore = false
+			c.LumicheraServiceTargets[0].CurrentState = CurrentUnregistered
 			return nil
 		})
 		close(dropNow)
@@ -662,7 +701,7 @@ func TestStaleGenerationTimeoutAndDisconnectTriggerCompensation(t *testing.T) {
 		reg.Wait()
 
 		mu.Lock()
-		gotCalls := append([]recordedNASCall(nil), calls...)
+		gotCalls := append([]recordedLumicheraServiceCall(nil), calls...)
 		mu.Unlock()
 		var sawPost, sawCompDelete bool
 		for _, c := range gotCalls {
@@ -684,7 +723,7 @@ func TestShutdownWaitsForActiveWorkerCompensationAndPersistsOrphan(t *testing.T)
 	postStarted := make(chan struct{}, 1)
 	postGate := make(chan struct{})
 
-	nas := newMockNASHarness(t, func(method string, payload ExternalRegisterRequest) (int, string) {
+	nas := newMockLumicheraServiceHarness(t, func(method string, payload ExternalRegisterRequest) (int, string) {
 		if method == http.MethodPost && payload.Key == "tok-shutdown-comp" {
 			select {
 			case postStarted <- struct{}{}:
@@ -709,7 +748,7 @@ func TestShutdownWaitsForActiveWorkerCompensationAndPersistsOrphan(t *testing.T)
 		c.Token = "tok-shutdown-comp"
 		return nil
 	})
-	cli := NewNASClient()
+	cli := NewLumicheraServiceClient()
 	cli.HTTP = nas.server.Client()
 	reg := NewRegistrationManager(store, NewServiceManager(store, pkgDir), cli, pkgDir)
 	reg.ShutdownTimeout = 2 * time.Second
@@ -730,7 +769,7 @@ func TestShutdownWaitsForActiveWorkerCompensationAndPersistsOrphan(t *testing.T)
 	if shutdownErr == nil {
 		t.Fatalf("expected non-nil shutdown error when in-flight POST compensation fails")
 	}
-	tgt := store.Get().NASTargets[0]
+	tgt := store.Get().LumicheraServiceTargets[0]
 	if len(tgt.OrphanSnapshots) != 1 || tgt.OrphanSnapshots[0].Snapshot.Token != "tok-shutdown-comp" {
 		t.Fatalf("expected orphan snapshot persisted before shutdown returned, got %+v", tgt)
 	}
@@ -738,7 +777,7 @@ func TestShutdownWaitsForActiveWorkerCompensationAndPersistsOrphan(t *testing.T)
 
 func TestTokenRegenerateWhileServiceStoppedDoesNotSendPost(t *testing.T) {
 	pkgDir := writeValidTestPackage(t, validExternalManifestJSON)
-	nas := newMockNASHarness(t, nil)
+	nas := newMockLumicheraServiceHarness(t, nil)
 
 	tmp := t.TempDir()
 	store, err := OpenConfigStore(filepath.Join(tmp, "panel-config.json"))
@@ -749,7 +788,7 @@ func TestTokenRegenerateWhileServiceStoppedDoesNotSendPost(t *testing.T) {
 		c.Token = "tok-initial-before-stop"
 		return nil
 	})
-	nasCli := NewNASClient()
+	nasCli := NewLumicheraServiceClient()
 	nasCli.HTTP = nas.server.Client()
 	mgr := NewServiceManager(store, pkgDir) // NOT started (Running == false)
 	srv := NewServer(store, mgr, nasCli, pkgDir)
@@ -760,7 +799,7 @@ func TestTokenRegenerateWhileServiceStoppedDoesNotSendPost(t *testing.T) {
 	if err := srv.Registration().AddAndRegister(context.Background(), "NAS", nas.server.URL); err != nil {
 		t.Fatal(err)
 	}
-	genBefore := store.Get().NASTargets[0].Generation
+	genBefore := store.Get().LumicheraServiceTargets[0].Generation
 	if len(nas.Calls()) != 1 {
 		t.Fatalf("expected 1 initial POST, got %d", len(nas.Calls()))
 	}
@@ -780,7 +819,7 @@ func TestTokenRegenerateWhileServiceStoppedDoesNotSendPost(t *testing.T) {
 	if len(nas.Calls()) != 1 {
 		t.Fatalf("token rotation while service stopped must not send NAS requests, got %+v", nas.Calls())
 	}
-	tgt := store.Get().NASTargets[0]
+	tgt := store.Get().LumicheraServiceTargets[0]
 	if tgt.Generation <= genBefore || tgt.AppliedGeneration >= tgt.Generation {
 		t.Fatalf("expected bumped pending generation after stopped token rotation, got %+v", tgt)
 	}
@@ -810,7 +849,7 @@ func TestCallerContextCanceledDoesNotAbortWorkerOrLeakRemoteState(t *testing.T) 
 	t.Run("browser_disconnect_after_nas_applied_post_still_records_registered", func(t *testing.T) {
 		applied := make(chan struct{}, 1)
 		release := make(chan struct{})
-		nas := newMockNASHarness(t, func(method string, payload ExternalRegisterRequest) (int, string) {
+		nas := newMockLumicheraServiceHarness(t, func(method string, payload ExternalRegisterRequest) (int, string) {
 			if method == http.MethodPost && payload.Key == "tok-caller-cancel" {
 				select {
 				case applied <- struct{}{}:
@@ -826,7 +865,7 @@ func TestCallerContextCanceledDoesNotAbortWorkerOrLeakRemoteState(t *testing.T) 
 			c.Token = "tok-caller-cancel"
 			return nil
 		})
-		cli := NewNASClient()
+		cli := NewLumicheraServiceClient()
 		cli.HTTP = nas.server.Client()
 		reg := NewRegistrationManager(store, NewServiceManager(store, pkgDir), cli, pkgDir)
 
@@ -847,14 +886,14 @@ func TestCallerContextCanceledDoesNotAbortWorkerOrLeakRemoteState(t *testing.T) 
 		close(release)
 		reg.Wait()
 
-		tgt := store.Get().NASTargets[0]
+		tgt := store.Get().LumicheraServiceTargets[0]
 		if tgt.CurrentState != CurrentRegistered || tgt.ActiveSnapshot == nil || tgt.ActiveSnapshot.Token != "tok-caller-cancel" {
 			t.Fatalf("caller cancel must not leave untracked remote registration, got %+v", tgt)
 		}
 	})
 
 	t.Run("unknown_outcome_with_unchanged_generation_persists_orphan_candidate", func(t *testing.T) {
-		nas := newMockNASHarness(t, func(method string, payload ExternalRegisterRequest) (int, string) {
+		nas := newMockLumicheraServiceHarness(t, func(method string, payload ExternalRegisterRequest) (int, string) {
 			if method == http.MethodPost {
 				time.Sleep(180 * time.Millisecond)
 			}
@@ -865,7 +904,7 @@ func TestCallerContextCanceledDoesNotAbortWorkerOrLeakRemoteState(t *testing.T) 
 			c.Token = "tok-unknown-unchanged"
 			return nil
 		})
-		cli := NewNASClient()
+		cli := NewLumicheraServiceClient()
 		cli.HTTP = nas.server.Client()
 		reg := NewRegistrationManager(store, NewServiceManager(store, pkgDir), cli, pkgDir)
 		reg.AttemptTimeout = 60 * time.Millisecond
@@ -876,7 +915,7 @@ func TestCallerContextCanceledDoesNotAbortWorkerOrLeakRemoteState(t *testing.T) 
 		_ = reg.AddAndRegister(context.Background(), "NAS", nas.server.URL)
 		reg.Wait()
 
-		tgt := store.Get().NASTargets[0]
+		tgt := store.Get().LumicheraServiceTargets[0]
 		if tgt.CurrentState == CurrentUnregistered {
 			t.Fatalf("unknown remote outcome must never mark target unregistered cleanly: %+v", tgt)
 		}
@@ -895,7 +934,7 @@ func TestExplicitUnregisterTimeoutRetainsTargetAndSnapshots(t *testing.T) {
 		releaseOnce.Do(func() { close(release) })
 	}
 
-	nas := newMockNASHarness(t, func(method string, payload ExternalRegisterRequest) (int, string) {
+	nas := newMockLumicheraServiceHarness(t, func(method string, payload ExternalRegisterRequest) (int, string) {
 		if method == http.MethodPost && payload.Key == "tok-hang-unreg" {
 			select {
 			case started <- struct{}{}:
@@ -913,7 +952,7 @@ func TestExplicitUnregisterTimeoutRetainsTargetAndSnapshots(t *testing.T) {
 		c.Token = "tok-hang-unreg"
 		return nil
 	})
-	cli := NewNASClient()
+	cli := NewLumicheraServiceClient()
 	cli.HTTP = nas.server.Client()
 	reg := NewRegistrationManager(store, NewServiceManager(store, pkgDir), cli, pkgDir)
 	reg.AttemptTimeout = 2 * time.Second
@@ -943,7 +982,7 @@ func TestExplicitUnregisterTimeoutRetainsTargetAndSnapshots(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected unregister timeout error while worker still active")
 	}
-	tgt := store.Get().NASTargets[0]
+	tgt := store.Get().LumicheraServiceTargets[0]
 	if tgt.CurrentState == CurrentUnregistered || len(tgt.OrphanSnapshots) == 0 {
 		t.Fatalf("timed-out explicit unregister must preserve unknown state and WAL orphan snapshot, got %+v", tgt)
 	}
@@ -962,7 +1001,7 @@ func TestShutdownTimeoutPreservesPendingSnapshotForRestartRecovery(t *testing.T)
 		releaseOnce.Do(func() { close(releaseSlowDelete) })
 	}
 
-	nas := newMockNASHarness(t, func(method string, payload ExternalRegisterRequest) (int, string) {
+	nas := newMockLumicheraServiceHarness(t, func(method string, payload ExternalRegisterRequest) (int, string) {
 		if method == http.MethodPost && payload.Key == "tok-wal-restart" {
 			select {
 			case postStarted <- struct{}{}:
@@ -986,7 +1025,7 @@ func TestShutdownTimeoutPreservesPendingSnapshotForRestartRecovery(t *testing.T)
 		c.Token = "tok-wal-restart"
 		return nil
 	})
-	cli := NewNASClient()
+	cli := NewLumicheraServiceClient()
 	cli.HTTP = nas.server.Client()
 	reg1 := NewRegistrationManager(store1, NewServiceManager(store1, pkgDir), cli, pkgDir)
 	reg1.ShutdownTimeout = 180 * time.Millisecond
@@ -1022,7 +1061,7 @@ func TestShutdownTimeoutPreservesPendingSnapshotForRestartRecovery(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	reloaded := store2.Get().NASTargets[0]
+	reloaded := store2.Get().LumicheraServiceTargets[0]
 	hasRecoverable := (reloaded.ActiveSnapshot != nil && reloaded.ActiveSnapshot.Token == "tok-wal-restart") ||
 		(len(reloaded.OrphanSnapshots) > 0 && reloaded.OrphanSnapshots[0].Snapshot.Token == "tok-wal-restart")
 	if !hasRecoverable {
@@ -1042,8 +1081,8 @@ func TestShutdownTimeoutPreservesPendingSnapshotForRestartRecovery(t *testing.T)
 		if err := reg2.RecoverPendingCleanups(context.Background()); err != nil {
 			t.Fatalf("RecoverPendingCleanups (same binding deferred) failed: %v", err)
 		}
-		if len(store2.Get().NASTargets[0].OrphanSnapshots) != 1 {
-			t.Fatalf("expected same-binding desired_registered orphan deferred to reconcileOnce, got %+v", store2.Get().NASTargets[0])
+		if len(store2.Get().LumicheraServiceTargets[0].OrphanSnapshots) != 1 {
+			t.Fatalf("expected same-binding desired_registered orphan deferred to reconcileOnce, got %+v", store2.Get().LumicheraServiceTargets[0])
 		}
 		_, _ = store2.Update(func(c *Config) error {
 			c.Token = "tok-rotated-after-restart"
@@ -1055,7 +1094,7 @@ func TestShutdownTimeoutPreservesPendingSnapshotForRestartRecovery(t *testing.T)
 	}
 	reg2.Wait()
 
-	after := store2.Get().NASTargets[0]
+	after := store2.Get().LumicheraServiceTargets[0]
 	if after.ActiveSnapshot != nil || len(after.OrphanSnapshots) != 0 || after.CurrentState != CurrentUnregistered {
 		t.Fatalf("expected clean unregistered state after restart recovery, got %+v", after)
 	}
@@ -1066,7 +1105,7 @@ func TestShutdownRejectsConcurrentRegistrationOperations(t *testing.T) {
 	deleteStarted := make(chan struct{}, 1)
 	releaseDelete := make(chan struct{})
 
-	nas := newMockNASHarness(t, func(method string, _ ExternalRegisterRequest) (int, string) {
+	nas := newMockLumicheraServiceHarness(t, func(method string, _ ExternalRegisterRequest) (int, string) {
 		if method == http.MethodDelete {
 			select {
 			case deleteStarted <- struct{}{}:
@@ -1078,7 +1117,7 @@ func TestShutdownRejectsConcurrentRegistrationOperations(t *testing.T) {
 	})
 
 	store, _ := OpenConfigStore(filepath.Join(t.TempDir(), "panel-config.json"))
-	cli := NewNASClient()
+	cli := NewLumicheraServiceClient()
 	cli.HTTP = nas.server.Client()
 	srv := NewServer(store, NewServiceManager(store, pkgDir), cli, pkgDir)
 	reg := srv.Registration()
@@ -1107,13 +1146,13 @@ func TestShutdownRejectsConcurrentRegistrationOperations(t *testing.T) {
 	}
 
 	// Concurrent HTTP registration & token rotate must return 409 Conflict
-	respReg, err := http.Post(panelTS.URL+"/api/nas/register", "application/json", strings.NewReader(`{"name":"X","url":"`+nas.server.URL+`"}`))
+	respReg, err := http.Post(panelTS.URL+"/api/lumichera_service/register", "application/json", strings.NewReader(`{"name":"X","url":"`+nas.server.URL+`"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	respReg.Body.Close()
 	if respReg.StatusCode != http.StatusConflict {
-		t.Fatalf("expected HTTP 409 for /api/nas/register during shutdown, got %d", respReg.StatusCode)
+		t.Fatalf("expected HTTP 409 for /api/lumichera_service/register during shutdown, got %d", respReg.StatusCode)
 	}
 
 	respTok, err := http.Post(panelTS.URL+"/api/token/regenerate", "application/json", nil)
@@ -1155,14 +1194,14 @@ func TestShutdownRejectsConcurrentRegistrationOperations(t *testing.T) {
 func TestStartupOrphanRecoveryConcurrentWithAutoStartSameBinding(t *testing.T) {
 	pkgDir := writeValidTestPackage(t, validExternalManifestJSON)
 
-	setupScenario := func(t *testing.T) (*ConfigStore, *RegistrationManager, *mockNASHarness, func(string) bool) {
+	setupScenario := func(t *testing.T) (*ConfigStore, *RegistrationManager, *mockLumicheraServiceHarness, func(string) bool) {
 		t.Helper()
 		var remoteMu sync.Mutex
 		remoteRegistered := map[string]bool{
 			"tok-same-binding": true,
 			"tok-stale-old":    true,
 		}
-		nas := newMockNASHarness(t, func(method string, payload ExternalRegisterRequest) (int, string) {
+		nas := newMockLumicheraServiceHarness(t, func(method string, payload ExternalRegisterRequest) (int, string) {
 			// Introduce tiny jitter on DELETE/POST to maximize interleaving under -race and stress runs.
 			time.Sleep(10 * time.Millisecond)
 			remoteMu.Lock()
@@ -1188,7 +1227,7 @@ func TestStartupOrphanRecoveryConcurrentWithAutoStartSameBinding(t *testing.T) {
 			return nil
 		})
 
-		cli := NewNASClient()
+		cli := NewLumicheraServiceClient()
 		cli.HTTP = nas.server.Client()
 		reg := NewRegistrationManager(store, NewServiceManager(store, pkgDir), cli, pkgDir)
 
@@ -1204,7 +1243,7 @@ func TestStartupOrphanRecoveryConcurrentWithAutoStartSameBinding(t *testing.T) {
 		staleSnap.Token = "tok-stale-old"
 
 		_, err = store.Update(func(c *Config) error {
-			c.NASTargets = []NASTarget{{
+			c.LumicheraServiceTargets = []LumicheraServiceTarget{{
 				Name:         "NAS",
 				URL:          nas.server.URL,
 				AutoRestore:  true,
@@ -1274,7 +1313,7 @@ func TestStartupOrphanRecoveryConcurrentWithAutoStartSameBinding(t *testing.T) {
 			t.Fatalf("expected stale orphan DELETE(tok-stale-old), got calls=%+v", nas.Calls())
 		}
 
-		tgt := store.Get().NASTargets[0]
+		tgt := store.Get().LumicheraServiceTargets[0]
 		if tgt.CurrentState != CurrentRegistered || tgt.ActiveSnapshot == nil || tgt.ActiveSnapshot.Token != "tok-same-binding" {
 			t.Fatalf("expected final local state registered with active snapshot, got %+v", tgt)
 		}
@@ -1296,7 +1335,7 @@ func TestStartupOrphanRecoveryConcurrentWithAutoStartSameBinding(t *testing.T) {
 		if !isRemoteRegistered("tok-same-binding") {
 			t.Fatalf("startup recovery must NOT delete desired_registered same-binding orphan")
 		}
-		mid := store.Get().NASTargets[0]
+		mid := store.Get().LumicheraServiceTargets[0]
 		if len(mid.OrphanSnapshots) != 1 || mid.OrphanSnapshots[0].Snapshot.Token != "tok-same-binding" {
 			t.Fatalf("expected only same-binding orphan deferred until reconcileOnce, got %+v", mid.OrphanSnapshots)
 		}
@@ -1308,7 +1347,7 @@ func TestStartupOrphanRecoveryConcurrentWithAutoStartSameBinding(t *testing.T) {
 		if !isRemoteRegistered("tok-same-binding") {
 			t.Fatalf("expected remote NAS registered after AutoStart reconcile; calls=%+v", nas.Calls())
 		}
-		after := store.Get().NASTargets[0]
+		after := store.Get().LumicheraServiceTargets[0]
 		if after.CurrentState != CurrentRegistered || after.AppliedGeneration != after.Generation || len(after.OrphanSnapshots) != 0 {
 			t.Fatalf("expected clean registered state with 0 orphans after reconcileOnce, got %+v", after)
 		}

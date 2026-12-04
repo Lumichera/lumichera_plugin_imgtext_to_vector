@@ -30,8 +30,7 @@ var (
 	semverStrictRe = regexp.MustCompile(`^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?$`)
 	pngMagic       = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
 
-	ErrManifestInvalid  = errors.New("invalid plugin manifest")
-	ErrIdentityConflict = errors.New("legacy config identity conflicts with manifest")
+	ErrManifestInvalid = errors.New("invalid plugin manifest")
 )
 
 // ManifestHealth describes the health check declaration in manifest.json.
@@ -82,16 +81,6 @@ type ManifestView struct {
 	Homepage        string `json:"homepage"`
 	Icon            string `json:"icon"`
 	IconSHA256      string `json:"icon_sha256"`
-}
-
-// LegacyIdentityFields holds optional identity fields read from an old panel-config.json
-// solely for fail-closed conflict detection against manifest.json.
-type LegacyIdentityFields struct {
-	PluginID    string
-	PluginName  string
-	Description string
-	Author      string
-	Homepage    string
 }
 
 // ValidateSemVer checks strict SemVer without leading "v" and without "+build".
@@ -291,34 +280,6 @@ func loadAndValidateIcon(realPkgDir, iconRel string) ([]byte, error) {
 		return nil, fmt.Errorf("icon %q dimensions %dx%d exceed %dx%d limit", iconRel, cfg.Width, cfg.Height, maxIconDimension, maxIconDimension)
 	}
 	return raw, nil
-}
-
-// CheckLegacyIdentityConflict returns an error if any non-empty legacy identity field
-// in an old panel-config.json disagrees with the authoritative manifest.json.
-func CheckLegacyIdentityConflict(m *Manifest, legacy LegacyIdentityFields) error {
-	if m == nil {
-		return fmt.Errorf("%w: manifest is nil", ErrManifestInvalid)
-	}
-	var conflicts []string
-	if v := strings.TrimSpace(legacy.PluginID); v != "" && v != m.ID {
-		conflicts = append(conflicts, fmt.Sprintf("plugin_id=%q != manifest.id=%q", v, m.ID))
-	}
-	if v := strings.TrimSpace(legacy.PluginName); v != "" && v != m.Name {
-		conflicts = append(conflicts, fmt.Sprintf("plugin_name=%q != manifest.name=%q", v, m.Name))
-	}
-	if v := strings.TrimSpace(legacy.Author); v != "" && v != m.Author {
-		conflicts = append(conflicts, fmt.Sprintf("author=%q != manifest.author=%q", v, m.Author))
-	}
-	if v := strings.TrimSpace(legacy.Description); v != "" && v != m.Description {
-		conflicts = append(conflicts, fmt.Sprintf("description mismatch"))
-	}
-	if v := strings.TrimSpace(legacy.Homepage); v != "" && v != m.Homepage {
-		conflicts = append(conflicts, fmt.Sprintf("homepage=%q != manifest.homepage=%q", v, m.Homepage))
-	}
-	if len(conflicts) > 0 {
-		return fmt.Errorf("%w: %s", ErrIdentityConflict, strings.Join(conflicts, "; "))
-	}
-	return nil
 }
 
 // CheckVersionMatch ensures manifest.version matches an expected artifact/release version.

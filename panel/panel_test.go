@@ -10,11 +10,13 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -84,7 +86,7 @@ func TestFetchPublicKeyFormats(t *testing.T) {
 			}))
 			t.Cleanup(ts.Close)
 
-			cli := NewNASClient()
+			cli := NewLumicheraServiceClient()
 			cli.HTTP = ts.Client()
 			got, err := cli.FetchPublicKey(context.Background(), ts.URL)
 			if err != nil {
@@ -130,7 +132,7 @@ func TestExternalRegisterAndUnregister(t *testing.T) {
 	}))
 	t.Cleanup(ts.Close)
 
-	cli := NewNASClient()
+	cli := NewLumicheraServiceClient()
 	cli.HTTP = ts.Client()
 	icon := IconPNGDataURL(makeValidPNGBytes(t))
 	req := ExternalRegisterRequest{
@@ -169,7 +171,7 @@ func TestExternalRegisterAndUnregister(t *testing.T) {
 }
 
 func TestExternalRegisterRejectsMissingVersionOrTypeFailClosed(t *testing.T) {
-	cli := NewNASClient()
+	cli := NewLumicheraServiceClient()
 	icon := IconPNGDataURL(makeValidPNGBytes(t))
 	if err := cli.Register(context.Background(), "http://127.0.0.1:9999", ExternalRegisterRequest{
 		ID:              DefaultPluginID,
@@ -205,13 +207,13 @@ func TestExternalRegisterErrorMappingAndRetryClassification(t *testing.T) {
 		wantSentinel  error
 		wantRetryable bool
 	}{
-		{http.StatusBadRequest, `{"Code":"ErrBadReq","Message":"bad"}`, ErrNASBadRequest, false},
-		{http.StatusUnauthorized, `{"Code":"ErrAuth","Message":"unauthorized"}`, ErrNASUnauthorized, false},
-		{http.StatusForbidden, `{"Code":"ErrPerm","Message":"forbidden"}`, ErrNASForbidden, false},
-		{http.StatusConflict, `{"Code":"ErrModeConflict","Message":"managed mode exists"}`, ErrNASModeConflict, false},
-		{http.StatusConflict, `{"Code":"ErrBusy","Message":"temporary lock retry"}`, ErrNASConflict, true},
-		{http.StatusInternalServerError, `{"Code":"ErrProbe","Message":"model failed"}`, ErrNASProbeFailed, false},
-		{http.StatusServiceUnavailable, `{"Code":"ErrUnreachable","Message":"unreachable"}`, ErrNASUnreachable, true},
+		{http.StatusBadRequest, `{"Code":"ErrBadReq","Message":"bad"}`, ErrLumicheraServiceBadRequest, false},
+		{http.StatusUnauthorized, `{"Code":"ErrAuth","Message":"unauthorized"}`, ErrLumicheraServiceUnauthorized, false},
+		{http.StatusForbidden, `{"Code":"ErrPerm","Message":"forbidden"}`, ErrLumicheraServiceForbidden, false},
+		{http.StatusConflict, `{"Code":"ErrModeConflict","Message":"managed mode exists"}`, ErrLumicheraServiceModeConflict, false},
+		{http.StatusConflict, `{"Code":"ErrBusy","Message":"temporary lock retry"}`, ErrLumicheraServiceConflict, true},
+		{http.StatusInternalServerError, `{"Code":"ErrProbe","Message":"model failed"}`, ErrLumicheraServiceProbeFailed, false},
+		{http.StatusServiceUnavailable, `{"Code":"ErrUnreachable","Message":"unreachable"}`, ErrLumicheraServiceUnreachable, true},
 		{http.StatusTooManyRequests, `{"Code":"ErrRateLimit","Message":"slow down"}`, nil, true},
 	}
 	for _, tc := range cases {
@@ -223,7 +225,7 @@ func TestExternalRegisterErrorMappingAndRetryClassification(t *testing.T) {
 			w.WriteHeader(tc.code)
 			_, _ = io.WriteString(w, tc.body)
 		}))
-		cli := NewNASClient()
+		cli := NewLumicheraServiceClient()
 		cli.HTTP = ts.Client()
 		err := cli.Register(context.Background(), ts.URL, ExternalRegisterRequest{
 			ID:              DefaultPluginID,
@@ -282,10 +284,45 @@ func TestBuildManagedEnvExcludesLegacyVars(t *testing.T) {
 	}
 }
 
-func TestServerEndToEndWithMockNAS(t *testing.T) {
+func TestRefreshStatusWaitsForChildListenPort(t *testing.T) {
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/model/status" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(ModelStatus{Status: "ready"})
+	}))
+	defer service.Close()
+	port, err := strconv.Atoi(strings.TrimPrefix(service.URL, "http://127.0.0.1:"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenConfigStore(filepath.Join(t.TempDir(), "panel-config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Update(func(c *Config) error {
+		c.ServiceHost = "127.0.0.1"
+		c.ServicePort = port
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	manager := NewServiceManager(store, t.TempDir())
+	manager.cmd = &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}
+	if status, err := manager.RefreshStatus(); err == nil {
+		t.Fatalf("accepted a status from the configured port before the child confirmed listening: %+v", status)
+	}
+	_, _ = fmt.Fprintf(manager, "LUMICHERA_LISTEN %d\n", port)
+	if status, err := manager.RefreshStatus(); err != nil || status.Status != "ready" {
+		t.Fatalf("failed to read status from the confirmed port: %+v, %v", status, err)
+	}
+}
+
+func TestServerEndToEndWithMockLumicheraService(t *testing.T) {
 	priv, pub := testRSAKeys(t)
 	var methods []string
-	mockNAS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mockService := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/config/rsa/publickey":
 			_ = json.NewEncoder(w).Encode(map[string]any{"Data": map[string]any{"publickey": string(pub)}})
@@ -302,22 +339,46 @@ func TestServerEndToEndWithMockNAS(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
-	t.Cleanup(mockNAS.Close)
+	t.Cleanup(mockService.Close)
 
 	pkgDir := writeValidTestPackage(t, validExternalManifestJSON)
 	tmp := t.TempDir()
-	store, err := OpenConfigStore(filepath.Join(tmp, "panel-config.json"))
+	cfgPath := filepath.Join(tmp, "panel-config.json")
+	store, err := OpenConfigStore(cfgPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	nasCli := NewNASClient()
-	nasCli.HTTP = mockNAS.Client()
-	srv := NewServer(store, NewServiceManager(store, pkgDir), nasCli, pkgDir)
+	svcCli := NewLumicheraServiceClient()
+	svcCli.HTTP = mockService.Client()
+	srv := NewServer(store, NewServiceManager(store, pkgDir), svcCli, pkgDir)
 	panelTS := httptest.NewServer(srv.Handler())
 	t.Cleanup(panelTS.Close)
 
-	// 1. Add and register to mock NAS
-	resp, err := http.Post(panelTS.URL+"/api/nas/register", "application/json", strings.NewReader(`{"name":"测试NAS","url":"`+mockNAS.URL+`"}`))
+	// 0. Legacy /api/nas/* routes MUST return 404
+	legacyChecks := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/api/nas/register"},
+		{http.MethodPost, "/api/nas/0/register"},
+		{http.MethodPost, "/api/nas/0/unregister"},
+		{http.MethodPost, "/api/nas/0/cleanup-orphans"},
+		{http.MethodDelete, "/api/nas/0"},
+	}
+	for _, lc := range legacyChecks {
+		req, _ := http.NewRequest(lc.method, panelTS.URL+lc.path, nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", lc.method, lc.path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("legacy route %s %s expected 404, got %d", lc.method, lc.path, resp.StatusCode)
+		}
+	}
+
+	// 1. Add and register to mock lumichera_service
+	resp, err := http.Post(panelTS.URL+"/api/lumichera_service/register", "application/json", strings.NewReader(`{"name":"测试宿主","url":"`+mockService.URL+`"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -326,8 +387,72 @@ func TestServerEndToEndWithMockNAS(t *testing.T) {
 		t.Fatalf("register status=%d", resp.StatusCode)
 	}
 
-	// 2. Unregister (disables auto_restore)
-	resp, err = http.Post(panelTS.URL+"/api/nas/0/unregister", "application/json", nil)
+	// Verify /api/state and saved panel-config.json use only new keys
+	stateResp, err := http.Get(panelTS.URL + "/api/state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateBody, _ := io.ReadAll(stateResp.Body)
+	stateResp.Body.Close()
+	if !strings.Contains(string(stateBody), `"lumichera_service_targets"`) || !strings.Contains(string(stateBody), `"lumichera_service_url"`) {
+		t.Fatalf("/api/state missing new keys: %s", string(stateBody))
+	}
+	for _, forbidden := range []string{`"nas_targets"`, `"nas_url"`, `"registered":`, `"legacy_registered"`, `"legacy_confirmation_required"`} {
+		if strings.Contains(string(stateBody), forbidden) {
+			t.Fatalf("/api/state must not expose legacy key %s: %s", forbidden, string(stateBody))
+		}
+	}
+	savedRaw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(savedRaw), `"lumichera_service_targets"`) || !strings.Contains(string(savedRaw), `"lumichera_service_url"`) {
+		t.Fatalf("saved config missing new keys: %s", string(savedRaw))
+	}
+	for _, forbidden := range []string{`"nas_targets"`, `"nas_url"`, `"registered":`, `"legacy_registered"`, `"legacy_confirmation_required"`} {
+		if strings.Contains(string(savedRaw), forbidden) {
+			t.Fatalf("saved config must not write legacy key %s: %s", forbidden, string(savedRaw))
+		}
+	}
+
+	// 2. Seed an orphan snapshot and clean it via POST /api/lumichera_service/0/cleanup-orphans
+	_, err = store.Update(func(c *Config) error {
+		c.LumicheraServiceTargets[0].OrphanSnapshots = []OrphanSnapshot{
+			{
+				Generation: 0,
+				Snapshot: &RegistrationSnapshot{
+					LumicheraServiceURL: mockService.URL,
+					ServiceURL:          "http://127.0.0.1:18080",
+					Token:               "orphan-tok",
+					ID:                  DefaultPluginID,
+					Name:                "图文转向量",
+					Type:                ExpandPluginType,
+					Version:             "1.0.0",
+					ProtocolVersion:     "1",
+				},
+				LastError:  "stale",
+				RecordedAt: time.Now().Format(time.RFC3339),
+			},
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err = http.Post(panelTS.URL+"/api/lumichera_service/0/cleanup-orphans", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("cleanup-orphans status=%d", resp.StatusCode)
+	}
+	if len(store.Get().LumicheraServiceTargets[0].OrphanSnapshots) != 0 {
+		t.Fatalf("expected orphan snapshots cleared")
+	}
+
+	// 3. Unregister (disables auto_restore)
+	resp, err = http.Post(panelTS.URL+"/api/lumichera_service/0/unregister", "application/json", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -335,17 +460,20 @@ func TestServerEndToEndWithMockNAS(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("unregister status=%d", resp.StatusCode)
 	}
-	if store.Get().NASTargets[0].AutoRestore {
+	if store.Get().LumicheraServiceTargets[0].AutoRestore {
 		t.Fatalf("explicit unregister must disable auto_restore")
 	}
 
-	// 3. Re-register and delete (delete MUST send DELETE first)
-	resp, err = http.Post(panelTS.URL+"/api/nas/0/register", "application/json", nil)
+	// 4. Re-register and delete (delete MUST send DELETE first)
+	resp, err = http.Post(panelTS.URL+"/api/lumichera_service/0/register", "application/json", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	reqDel, _ := http.NewRequest(http.MethodDelete, panelTS.URL+"/api/nas/0", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("reregister status=%d", resp.StatusCode)
+	}
+	reqDel, _ := http.NewRequest(http.MethodDelete, panelTS.URL+"/api/lumichera_service/0", nil)
 	resp, err = http.DefaultClient.Do(reqDel)
 	if err != nil {
 		t.Fatal(err)
@@ -355,7 +483,7 @@ func TestServerEndToEndWithMockNAS(t *testing.T) {
 		t.Fatalf("delete status=%d", resp.StatusCode)
 	}
 
-	wantMethods := []string{http.MethodPost, http.MethodDelete, http.MethodPost, http.MethodDelete}
+	wantMethods := []string{http.MethodPost, http.MethodDelete, http.MethodDelete, http.MethodPost, http.MethodDelete}
 	if strings.Join(methods, ",") != strings.Join(wantMethods, ",") {
 		t.Fatalf("methods=%v want %v", methods, wantMethods)
 	}
@@ -369,7 +497,7 @@ func TestServerManifestInvalidBlocksRegistrationButExposesErrorInState(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := NewServer(store, NewServiceManager(store, pkgDir), NewNASClient(), pkgDir)
+	srv := NewServer(store, NewServiceManager(store, pkgDir), NewLumicheraServiceClient(), pkgDir)
 	panelTS := httptest.NewServer(srv.Handler())
 	t.Cleanup(panelTS.Close)
 
@@ -387,7 +515,7 @@ func TestServerManifestInvalidBlocksRegistrationButExposesErrorInState(t *testin
 	}
 
 	// Registration must fail-closed (HTTP 400)
-	regResp, err := http.Post(panelTS.URL+"/api/nas/register", "application/json", strings.NewReader(`{"name":"NAS","url":"http://127.0.0.1:8962"}`))
+	regResp, err := http.Post(panelTS.URL+"/api/lumichera_service/register", "application/json", strings.NewReader(`{"name":"宿主","url":"http://127.0.0.1:8962"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -419,7 +547,7 @@ func TestStateMasksBearerTokenAndPanelAuthEnforced(t *testing.T) {
 		c.Token = secretToken
 		return nil
 	})
-	srv := NewServer(store, NewServiceManager(store, pkgDir), NewNASClient(), pkgDir)
+	srv := NewServer(store, NewServiceManager(store, pkgDir), NewLumicheraServiceClient(), pkgDir)
 	srv.SetPanelAuthToken("panel-admin-secret")
 	panelTS := httptest.NewServer(srv.Handler())
 	t.Cleanup(panelTS.Close)
@@ -472,26 +600,454 @@ func TestStateMasksBearerTokenAndPanelAuthEnforced(t *testing.T) {
 	}
 }
 
-func TestConfigLegacyIdentityConflictBlocksRegistration(t *testing.T) {
-	pkgDir := writeValidTestPackage(t, validExternalManifestJSON)
+func TestConfigRejectsLegacyAndUnknownFields(t *testing.T) {
 	tmp := t.TempDir()
-	cfgPath := filepath.Join(tmp, "panel-config.json")
-	legacyJSON := `{
+	cases := []struct {
+		name      string
+		raw       string
+		wantField string
+	}{
+		{
+			name:      "legacy nas_targets",
+			raw:       `{"token":"t1","nas_targets":[]}`,
+			wantField: "nas_targets",
+		},
+		{
+			name:      "uppercase NAS_TARGETS",
+			raw:       `{"token":"t1","NAS_TARGETS":[]}`,
+			wantField: "NAS_TARGETS",
+		},
+		{
+			name:      "legacy plugin_id",
+			raw:       `{"token":"t1","plugin_id":"lumichera_plugin_imgtext_to_vector","lumichera_service_targets":[]}`,
+			wantField: "plugin_id",
+		},
+		{
+			name:      "legacy plugin_name",
+			raw:       `{"token":"t1","plugin_name":"图文转向量","lumichera_service_targets":[]}`,
+			wantField: "plugin_name",
+		},
+		{
+			name:      "legacy description",
+			raw:       `{"token":"t1","description":"desc","lumichera_service_targets":[]}`,
+			wantField: "description",
+		},
+		{
+			name:      "legacy author",
+			raw:       `{"token":"t1","author":"Lumichera","lumichera_service_targets":[]}`,
+			wantField: "author",
+		},
+		{
+			name:      "legacy homepage",
+			raw:       `{"token":"t1","homepage":"https://example.com","lumichera_service_targets":[]}`,
+			wantField: "homepage",
+		},
+		{
+			name:      "legacy target registered",
+			raw:       `{"token":"t1","lumichera_service_targets":[{"name":"h","url":"http://127.0.0.1:8962","registered":true}]}`,
+			wantField: "registered",
+		},
+		{
+			name:      "legacy target legacy_registered",
+			raw:       `{"token":"t1","lumichera_service_targets":[{"name":"h","url":"http://127.0.0.1:8962","legacy_registered":true}]}`,
+			wantField: "legacy_registered",
+		},
+		{
+			name:      "legacy target legacy_confirmation_required",
+			raw:       `{"token":"t1","lumichera_service_targets":[{"name":"h","url":"http://127.0.0.1:8962","legacy_confirmation_required":true}]}`,
+			wantField: "legacy_confirmation_required",
+		},
+		{
+			name: "legacy nas_url in active_snapshot",
+			raw: `{
+				"token":"t1",
+				"lumichera_service_targets":[{
+					"name":"h",
+					"url":"http://127.0.0.1:8962",
+					"active_snapshot":{"nas_url":"http://127.0.0.1:8962"}
+				}]
+			}`,
+			wantField: "nas_url",
+		},
+		{
+			name: "legacy nas_url in pending_snapshot",
+			raw: `{
+				"token":"t1",
+				"lumichera_service_targets":[{
+					"name":"h",
+					"url":"http://127.0.0.1:8962",
+					"pending_snapshot":{"nas_url":"http://127.0.0.1:8962"}
+				}]
+			}`,
+			wantField: "nas_url",
+		},
+		{
+			name: "legacy nas_url in orphan_snapshots",
+			raw: `{
+				"token":"t1",
+				"lumichera_service_targets":[{
+					"name":"h",
+					"url":"http://127.0.0.1:8962",
+					"orphan_snapshots":[{"generation":1,"snapshot":{"nas_url":"http://127.0.0.1:8962"}}]
+				}]
+			}`,
+			wantField: "nas_url",
+		},
+		{
+			name: "uppercase NAS_URL in active_snapshot",
+			raw: `{
+				"token":"t1",
+				"lumichera_service_targets":[{
+					"name":"h",
+					"url":"http://127.0.0.1:8962",
+					"active_snapshot":{"NAS_URL":"http://127.0.0.1:8962"}
+				}]
+			}`,
+			wantField: "NAS_URL",
+		},
+		{
+			name:      "unknown root field",
+			raw:       `{"token":"t1","unexpected_option":123,"lumichera_service_targets":[]}`,
+			wantField: "unexpected_option",
+		},
+		{
+			name:      "trailing json value",
+			raw:       `{"token":"t1","lumichera_service_targets":[]} {"extra":1}`,
+			wantField: "trailing",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(tmp, strings.ReplaceAll(tc.name, " ", "_")+".json")
+			if err := os.WriteFile(p, []byte(tc.raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := OpenConfigStore(p)
+			if err == nil {
+				t.Fatalf("expected OpenConfigStore to reject %s", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.wantField) {
+				t.Fatalf("expected error to mention %q, got %v", tc.wantField, err)
+			}
+		})
+	}
+}
+
+func TestConfigCurrentSchemaRoundTripAndExampleConfig(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "current.json")
+	currentJSON := `{
 		"service_host": "127.0.0.1",
 		"service_port": 18080,
-		"token": "abc",
-		"plugin_id": "conflicting-custom-id",
-		"nas_targets": []
+		"token": "secret-token-value-1234567890",
+		"lumichera_service_targets": [
+			{
+				"name": "现行宿主",
+				"url": "http://192.168.10.2:8962/",
+				"auto_restore": true,
+				"desired_state": "registered",
+				"current_state": "registered",
+				"generation": 3,
+				"applied_generation": 3,
+				"active_snapshot": {
+					"lumichera_service_url": "http://192.168.10.2:8962",
+					"service_url": "http://192.168.10.3:18080",
+					"token": "secret-token-value-1234567890",
+					"id": "lumichera_plugin_imgtext_to_vector",
+					"name": "图文转向量",
+					"type": "ImageTextToVector",
+					"version": "1.0.0",
+					"protocol_version": "1"
+				},
+				"pending_snapshot": {
+					"lumichera_service_url": "http://192.168.10.9:8962",
+					"service_url": "http://192.168.10.3:18080",
+					"token": "tok-new",
+					"id": "lumichera_plugin_imgtext_to_vector",
+					"name": "图文转向量",
+					"type": "ImageTextToVector",
+					"version": "1.0.0",
+					"protocol_version": "1"
+				},
+				"orphan_snapshots": [
+					{
+						"generation": 1,
+						"snapshot": {
+							"lumichera_service_url": "http://192.168.10.1:8962",
+							"service_url": "http://192.168.10.3:18080",
+							"token": "tok-old",
+							"id": "lumichera_plugin_imgtext_to_vector",
+							"name": "图文转向量",
+							"type": "ImageTextToVector",
+							"version": "1.0.0",
+							"protocol_version": "1"
+						},
+						"last_error": "timeout",
+						"recorded_at": "2026-12-01T00:00:00Z"
+					}
+				]
+			}
+		]
 	}`
-	if err := os.WriteFile(cfgPath, []byte(legacyJSON), 0o600); err != nil {
+	if err := os.WriteFile(cfgPath, []byte(currentJSON), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	store, err := OpenConfigStore(cfgPath)
 	if err != nil {
+		t.Fatalf("OpenConfigStore current: %v", err)
+	}
+	cfg := store.Get()
+	if len(cfg.LumicheraServiceTargets) != 1 {
+		t.Fatalf("expected 1 target, got %d", len(cfg.LumicheraServiceTargets))
+	}
+	tgt := cfg.LumicheraServiceTargets[0]
+	if tgt.URL != "http://192.168.10.2:8962" {
+		t.Fatalf("expected normalized target URL, got %q", tgt.URL)
+	}
+	if tgt.ActiveSnapshot == nil || tgt.ActiveSnapshot.LumicheraServiceURL != "http://192.168.10.2:8962" || tgt.ActiveSnapshot.Token != "secret-token-value-1234567890" {
+		t.Fatalf("unexpected active snapshot: %+v", tgt.ActiveSnapshot)
+	}
+	if tgt.PendingSnapshot == nil || tgt.PendingSnapshot.LumicheraServiceURL != "http://192.168.10.9:8962" {
+		t.Fatalf("unexpected pending snapshot: %+v", tgt.PendingSnapshot)
+	}
+	if len(tgt.OrphanSnapshots) != 1 || tgt.OrphanSnapshots[0].Snapshot.LumicheraServiceURL != "http://192.168.10.1:8962" {
+		t.Fatalf("unexpected orphan snapshots: %+v", tgt.OrphanSnapshots)
+	}
+
+	viewBytes, err := json.Marshal(cfg.View())
+	if err != nil {
 		t.Fatal(err)
 	}
-	reg := NewRegistrationManager(store, NewServiceManager(store, pkgDir), NewNASClient(), pkgDir)
-	if err := reg.AddAndRegister(context.Background(), "NAS", "http://127.0.0.1:8962"); !errors.Is(err, ErrIdentityConflict) {
-		t.Fatalf("expected ErrIdentityConflict, got %v", err)
+	viewStr := string(viewBytes)
+	if !strings.Contains(viewStr, `"lumichera_service_targets"`) || !strings.Contains(viewStr, `"lumichera_service_url"`) {
+		t.Fatalf("ConfigView missing current keys: %s", viewStr)
+	}
+	for _, forbidden := range []string{`"nas_targets"`, `"nas_url"`, `"registered":`, `"legacy_registered"`, `"legacy_confirmation_required"`, "secret-token-value-1234567890"} {
+		if strings.Contains(viewStr, forbidden) {
+			t.Fatalf("ConfigView leaked forbidden field or secret %s: %s", forbidden, viewStr)
+		}
+	}
+
+	if _, err := store.Update(func(c *Config) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	savedBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	savedStr := string(savedBytes)
+	for _, forbidden := range []string{`"nas_targets"`, `"nas_url"`, `"registered":`, `"legacy_registered"`, `"legacy_confirmation_required"`} {
+		if strings.Contains(savedStr, forbidden) {
+			t.Fatalf("saved config wrote legacy key %s: %s", forbidden, savedStr)
+		}
+	}
+	reopened, err := OpenConfigStore(cfgPath)
+	if err != nil {
+		t.Fatalf("reopen saved config: %v", err)
+	}
+	if len(reopened.Get().LumicheraServiceTargets) != 1 || reopened.Get().LumicheraServiceTargets[0].ActiveSnapshot.LumicheraServiceURL != "http://192.168.10.2:8962" {
+		t.Fatalf("reopened config lost target/snapshot: %+v", reopened.Get().LumicheraServiceTargets)
+	}
+
+	// Verify tracked repo example config loads cleanly under strict decoding
+	if _, err := OpenConfigStore(filepath.Join("..", "panel-config.example.json")); err != nil {
+		t.Fatalf("panel-config.example.json failed strict load: %v", err)
+	}
+}
+
+func TestPanelModelAliases(t *testing.T) {
+	pkgDir := writeValidTestPackage(t, validExternalManifestJSON)
+	store, err := OpenConfigStore(filepath.Join(t.TempDir(), "panel-config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry := filepath.Join(pkgDir, "models.json")
+	if err := os.WriteFile(registry, []byte(`{"models":[{"name":"first"},{"name":"second"}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(modelsConfigEnv, "models.json")
+	if _, err := store.Update(func(c *Config) error {
+		c.ModelsConfig = ""
+		c.ModelName = "first"
+		c.ModelWeightSHA256 = strings.Repeat("a", 64)
+		c.ModelVersion = "1.0"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	manager := NewServiceManager(store, pkgDir)
+	handler := NewServer(store, manager, nil, pkgDir).Handler()
+	request := func(method, path, body string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(method, path, strings.NewReader(body)))
+		if response.Code != want {
+			t.Fatalf("%s %s returned %d, want %d: %s", method, path, response.Code, want, response.Body)
+		}
+		return response
+	}
+
+	state := request(http.MethodGet, "/api/state", "", http.StatusOK)
+	if !strings.Contains(state.Body.String(), `"models":["first","second"]`) {
+		t.Fatalf("state did not expose deployment aliases: %s", state.Body)
+	}
+	request(http.MethodPost, "/api/config", `{"model_name":"unknown"}`, http.StatusBadRequest)
+	if got := store.Get().ModelName; got != "first" {
+		t.Fatalf("invalid alias replaced saved model with %q", got)
+	}
+	request(http.MethodPost, "/api/service/load", `{"model_name":"unknown","restart":true}`, http.StatusBadRequest)
+	request(http.MethodPost, "/api/service/load", `{"model_name":"second","sha256":"invalid","restart":true}`, http.StatusBadRequest)
+	request(http.MethodPost, "/api/config", `{"model_name":"second"}`, http.StatusOK)
+	if got := store.Get().modelSelection(); got != (modelSelection{Name: "second"}) {
+		t.Fatalf("switching saved alias carried old metadata: %+v", got)
+	}
+
+	secondRegistry := filepath.Join(pkgDir, "replacement.json")
+	if err := os.WriteFile(secondRegistry, []byte(`[{"name":"third"}]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	state = request(http.MethodPost, "/api/config", `{"models_config":`+strconv.Quote(secondRegistry)+`}`, http.StatusOK)
+	if !strings.Contains(state.Body.String(), `"models":["third"]`) || store.Get().ModelName != "" {
+		t.Fatalf("replacement registry did not clear the unavailable selection: %s", state.Body)
+	}
+	if err := os.WriteFile(secondRegistry, []byte(`[{"name":"third"},{"name":"third"}]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	state = request(http.MethodGet, "/api/state", "", http.StatusOK)
+	if !strings.Contains(state.Body.String(), `"models":[]`) || !strings.Contains(state.Body.String(), "重复别名") {
+		t.Fatalf("invalid registry was advertised as selectable: %s", state.Body)
+	}
+}
+
+func TestServerConfigRejectsLegacyAndUnknownFieldsWithoutOverwriting(t *testing.T) {
+	pkgDir := writeValidTestPackage(t, validExternalManifestJSON)
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "panel-config.json")
+	store, err := OpenConfigStore(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.Update(func(c *Config) error {
+		c.ServicePort = 19235
+		c.ModelName = "chinese-clip-vit-large-patch14"
+		c.AutoLoad = true
+		c.AutoStart = true
+		c.AdvertiseURL = "http://127.0.0.1:19235"
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	diskBefore, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(store, NewServiceManager(store, pkgDir), NewLumicheraServiceClient(), pkgDir)
+	panelTS := httptest.NewServer(srv.Handler())
+	t.Cleanup(panelTS.Close)
+
+	badPayloads := []struct {
+		name      string
+		body      string
+		wantError string
+	}{
+		{"legacy plugin_id only", `{"plugin_id":"old-id"}`, "plugin_id"},
+		{"mixed valid and legacy plugin_name", `{"service_port":18080,"plugin_name":"legacy"}`, "plugin_name"},
+		{"legacy nas_targets", `{"nas_targets":[]}`, "nas_targets"},
+		{"unknown field", `{"unknown_extra":true}`, "unknown_extra"},
+		{"trailing json", `{"service_port":18080} {"extra":1}`, "trailing"},
+		{"null body", `null`, "object"},
+	}
+
+	for _, tc := range badPayloads {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := http.Post(panelTS.URL+"/api/config", "application/json", strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rawBody, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("expected 400 for %s, got %d (%s)", tc.name, resp.StatusCode, string(rawBody))
+			}
+			if !strings.Contains(string(rawBody), tc.wantError) {
+				t.Fatalf("expected error body to contain %q, got %s", tc.wantError, string(rawBody))
+			}
+
+			gotCfg := store.Get()
+			if gotCfg.ServicePort != 19235 || gotCfg.ModelName != "chinese-clip-vit-large-patch14" || !gotCfg.AutoLoad || !gotCfg.AutoStart {
+				t.Fatalf("rejected POST /api/config mutated in-memory config: %+v", gotCfg)
+			}
+			diskAfter, err := os.ReadFile(cfgPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(diskBefore, diskAfter) {
+				t.Fatalf("rejected POST /api/config modified on-disk config:\nbefore=%s\nafter=%s", string(diskBefore), string(diskAfter))
+			}
+		})
+	}
+
+	// Oversized request (> 1 MiB), including a second JSON value past the 1 MiB boundary,
+	// must be rejected BEFORE decoding or mutating config (both known Content-Length and chunked).
+	oversizedTrailing := `{"service_port":18080}` + strings.Repeat(" ", maxStrictJSONBodyBytes) + `{"extra":1}`
+	for _, chunked := range []bool{false, true} {
+		name := "oversized_known_length"
+		var body io.Reader = strings.NewReader(oversizedTrailing)
+		if chunked {
+			name = "oversized_chunked"
+			body = struct{ io.Reader }{strings.NewReader(oversizedTrailing)}
+		}
+		t.Run(name, func(t *testing.T) {
+			resp, err := http.Post(panelTS.URL+"/api/config", "application/json", body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rawBody, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusRequestEntityTooLarge {
+				t.Fatalf("expected 413 for %s, got %d (%s)", name, resp.StatusCode, string(rawBody))
+			}
+			gotCfg := store.Get()
+			if gotCfg.ServicePort != 19235 || gotCfg.ModelName != "chinese-clip-vit-large-patch14" || !gotCfg.AutoLoad || !gotCfg.AutoStart {
+				t.Fatalf("oversized POST /api/config mutated in-memory config: %+v", gotCfg)
+			}
+			diskAfter, err := os.ReadFile(cfgPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(diskBefore, diskAfter) {
+				t.Fatalf("oversized POST /api/config modified on-disk config")
+			}
+		})
+	}
+
+	// Partial valid update should only update specified fields without zeroing omitted settings
+	resp, err := http.Post(panelTS.URL+"/api/config", "application/json", strings.NewReader(`{"service_port":19236}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for valid partial config update, got %d", resp.StatusCode)
+	}
+	afterValid := store.Get()
+	if afterValid.ServicePort != 19236 || afterValid.ModelName != "chinese-clip-vit-large-patch14" || !afterValid.AutoLoad || !afterValid.AutoStart {
+		t.Fatalf("valid partial config update corrupted existing fields: %+v", afterValid)
+	}
+
+	// Register endpoint also rejects unknown legacy field nas_url
+	regResp, err := http.Post(panelTS.URL+"/api/lumichera_service/register", "application/json", strings.NewReader(`{"name":"h","nas_url":"http://127.0.0.1:8962"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	regBody, _ := io.ReadAll(regResp.Body)
+	regResp.Body.Close()
+	if regResp.StatusCode != http.StatusBadRequest || !strings.Contains(string(regBody), "nas_url") {
+		t.Fatalf("expected 400 mentioning nas_url, got %d (%s)", regResp.StatusCode, string(regBody))
 	}
 }
