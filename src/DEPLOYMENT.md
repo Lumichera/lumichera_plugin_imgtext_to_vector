@@ -1,5 +1,7 @@
 # 图文转向量 External 服务独立部署指南
 
+[English](https://github.com/Lumichera/lumichera_plugin_imgtext_to_vector/blob/main/src/DEPLOYMENT.en.md)
+
 本指南说明如何独立部署、校验并注册 `lumichera_plugin_imgtext_to_vector`（`type=ImageTextToVector`、`mode=external`、`protocol_version=1`）外部推理服务。
 
 ---

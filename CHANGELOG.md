@@ -1,5 +1,7 @@
 # Changelog
 
+[简体中文](CHANGELOG.zh-CN.md)
+
 ## Unreleased (Candidate - External Architecture Migration)
 
 > **Release Gate Notice**: Git metadata, release Tag, Registry confirmation, real local weight verification, and target Lumichera host acceptance are still pending. Only candidate artifacts (`candidate-...zip`) may be generated until all gates are satisfied.
