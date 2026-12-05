@@ -1,9 +1,7 @@
-# License Status
+# 许可证与授权范围
 
-当前工作区尚未提供经确认的开源许可或授权来源文件（`LICENSE`）。
+项目自有代码、文档及插件图标采用 [Apache License 2.0](LICENSE)。版权声明为 `Copyright 2026 Lumichera`。
 
-按发布边界要求：
+第三方依赖和模型权重适用各自的许可条款。发布前应核对所用第三方材料的条款和再分发要求。模型来源、获取和校验方式见[部署指南](src/DEPLOYMENT.md)。
 
-- 在明确确认许可协议类型、版权归属与第三方依赖/模型权重授权要求之前，不自动生成或伪造 `LICENSE` 文件。
-- 候选登记 ZIP（`candidate-lumichera_plugin_imgtext_to_vector-<version>-any-any.zip`）默认不包含 `LICENSE`。
-- 正式发布前必须补齐经确认的 `LICENSE` 并重新执行打包与 `verify-release` 验收。
+正式登记包使用 `--include-license` 将 [src/LICENSE](src/LICENSE) 加入 ZIP 根目录，并执行 `verify-release`。更新许可声明时，保持仓库根目录与登记包使用的两份许可文件一致。

@@ -15,7 +15,7 @@
 
 ## 架构说明
 
-- **登记包职责**：仅向宿主声明扩展元数据与图标（`manifest.json`、`icon.png`、`README.md`、`DEPLOYMENT.md`；`LICENSE` 仅在授权来源确认后加入）。
+- **登记包职责**：向宿主提供扩展元数据、图标及部署文档。正式登记包通过 `--include-license` 附带 [Apache-2.0 许可证](LICENSE)。
 - **独立推理服务**：Python Chinese-CLIP 推理服务与 Go 管理面板由部署方从独立源码仓库安装、启动和维护，详见 [DEPLOYMENT.md](./DEPLOYMENT.md)。
 - **强制鉴权与可恢复语义**：外部服务强制要求 `Authorization: Bearer <token>`；模型加载失败时 HTTP 保持监听并返回 `status: "failed"`，修复后可通过 `POST /model/load` 恢复为 `ready`。
 

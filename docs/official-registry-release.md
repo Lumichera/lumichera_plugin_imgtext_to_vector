@@ -8,7 +8,7 @@ Lumichera 安装登记 ZIP 后，由部署者独立启动 Python 推理服务和
 
 - [ ] 在 [官方 Registry 登记目录][registry-files] 和目标宿主核对插件 ID。首次登记走第 5 节。若已有同 ID 的历史安装或登记，先核对类型、模式和版本，按 [迁移与回滚手册](migration-managed-to-external.md) 确认切换方案并演练。
 - [ ] 核对 [GitHub Releases][plugin-releases]、远端 tag 和 Registry 版本记录，选定未占用的 SemVer。当前 Manifest 为 `1.0.0`，对应 tag `v1.0.0`。正式版的 Release 不勾选 **This is a pre-release**。预发布版使用 `1.0.0-beta.1` 这类版本，并勾选该选项。
-- [ ] 按 [授权状态](../LICENSE-STATUS.md) 确认项目、图标、第三方依赖及实际部署的模型权重授权。将确认后的 `LICENSE` 放入 `src` 供打包，并在 [部署指南](../src/DEPLOYMENT.md) 给出模型来源、版本、获取方式及校验方式。
+- [ ] 核对发布用的第三方依赖和实际部署的模型权重授权，并在 [部署指南](../src/DEPLOYMENT.md) 记录模型来源、版本、获取方式及校验方式。项目自有代码、文档和图标采用 Apache-2.0，打包时使用 [src/LICENSE](../src/LICENSE)。详见 [授权范围](../LICENSE-STATUS.md)。
 - [ ] 确定首发宿主的 OS、架构和 Lumichera 版本范围。只验收了一个宿主版本时，附件的最小和最大宿主版本可填写同一个版本。`any/any` 适用于已有对应兼容性验收的外部登记包。推理服务的 Python、OS 和 CPU/CUDA 支持范围另在部署文档记录。
 - [ ] 更新 [变更记录](../CHANGELOG.md)，将本次发布的 Manifest、授权文件和文档提交到发布提交。配置样例使用占位值。真实 Token、Lumichera 服务地址和模型目录配置保留在部署环境。
 

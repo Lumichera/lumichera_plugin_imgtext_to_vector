@@ -2,10 +2,11 @@
 
 ## Unreleased (Candidate - External Architecture Migration)
 
-> **Release Gate Notice**: Git metadata, release Tag, Registry confirmation, confirmed `LICENSE`, real local weight verification, and target Lumichera host acceptance are still pending. Only candidate artifacts (`candidate-...zip`) may be generated until all gates are satisfied.
+> **Release Gate Notice**: Git metadata, release Tag, Registry confirmation, real local weight verification, and target Lumichera host acceptance are still pending. Only candidate artifacts (`candidate-...zip`) may be generated until all gates are satisfied.
 
 ### Changed / Added
 
+- Licensed the project-owned code, documentation, and plugin icon under Apache-2.0 and added the license to the repository and registration package source.
 - Corrected the external manifest, registration panel, and candidate builder to use the standard `ImageTextToVector` capability type. Existing registrations using the previous type require a host and Registry migration plan before deployment.
 
 - **Manifest & Identity Single Source of Truth**:
