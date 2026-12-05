@@ -108,4 +108,4 @@ go run . --listen 127.0.0.1:18090 --config panel-config.json --pkg-dir src
 
 ## 6. 升级、迁移与回滚
 
-从旧 `managed` 模式向同 ID `external` 模式迁移属于破坏性变更，必须严格满足前置门槛（宿主与 Registry 批准、未使用的新 SemVer、备份与回滚演练），具体步骤参见源码仓库 `docs/migration-managed-to-external.md`。
+从旧 `managed` 模式向同 ID `external` 模式迁移属于破坏性变更，必须严格满足前置门槛（宿主与 Registry 批准、未使用的新 SemVer、备份与回滚演练）。
