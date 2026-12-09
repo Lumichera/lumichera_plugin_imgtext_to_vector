@@ -4,7 +4,7 @@
   "kind": "expand",
   "type": "ImageTextToVector",
   "name": "图文转向量",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "Lumichera",
   "homepage": "",
   "description": "把中文文本或图片转成向量，供主程序做语义检索与图文匹配。",

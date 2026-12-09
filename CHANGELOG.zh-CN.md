@@ -2,6 +2,24 @@
 
 [English](CHANGELOG.md)
 
+## 1.0.1（已发布）
+
+> **发布说明**：`1.0.1` 是在 `1.0.0` 基础上的维护版本。宿主与真实模型验收的结论以 Release 说明和验收记录为准；在补充可复现证据前，不声明具体平台或宿主版本兼容范围。
+
+### 变更
+
+- 注销改用 `POST /appstore/expand/register/delete` 并发送冻结的旧快照；注册仍使用 `POST /appstore/expand/register`。
+- 移除面板 `/api/lumichera_service/{i}/cleanup-orphans` 接口。孤立快照改在显式注销与关闭流程中清理；删除失败时返回 `can_force`，允许显式强制删除本地记录。
+- 面板错误提示与界面文案统一改为“删除本地记录”（强制删除时提示需人工核查远端残留）。
+
+### 新增
+
+- 英文文档：`README.en.md`、`CHANGELOG.md`、`LICENSE-STATUS.en.md`，以及 `*.en.md` 版本的服务 API、部署指南和登记包说明。
+
+### 文档
+
+- 部署指南补充 `register/delete` 注销流程说明，并要求正式登记包通过 `--include-license` 附带 `LICENSE`。
+
 ## 1.0.0（已发布）
 
 > **发布说明**：`1.0.0` 已发布并由 Registry 收录（tag `v1.0.0`）。未完成的验收项以 Release 说明与验收记录为准；在补充可复现证据前，不声明具体平台或宿主版本兼容范围。

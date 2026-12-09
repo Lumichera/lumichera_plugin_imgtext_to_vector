@@ -2,6 +2,24 @@
 
 [简体中文](CHANGELOG.zh-CN.md)
 
+## 1.0.1 (Released)
+
+> **Release notice**: `1.0.1` is a maintenance release on top of `1.0.0`. Host and real-model acceptance results follow the release notes and acceptance records; no specific platform or host version compatibility range is claimed until reproducible evidence is added.
+
+### Changed
+
+- Unregistration now uses `POST /appstore/expand/register/delete` with the frozen old snapshot, while registration remains `POST /appstore/expand/register`.
+- Removed the panel `/api/lumichera_service/{i}/cleanup-orphans` endpoint. Orphan snapshots are cleaned during explicit unregistration and shutdown, and a failed removal now reports `can_force` for explicit local record deletion.
+- Panel error messages and UI copy now describe removal as deleting the local record (with manual remote verification when forced).
+
+### Added
+
+- English documentation: `README.en.md`, `CHANGELOG.md`, `LICENSE-STATUS.en.md`, and the `*.en.md` API, deployment, and registration package guides.
+
+### Docs
+
+- Deployment guide now documents the `register/delete` unregistration flow and requires `LICENSE` in formal registration packages built with `--include-license`.
+
 ## 1.0.0 (Released)
 
 > **Release notice**: `1.0.0` is released and published in the Registry (tag `v1.0.0`). Any outstanding acceptance items follow the release notes and acceptance records; no specific platform or host version compatibility range is claimed until reproducible evidence is added.
