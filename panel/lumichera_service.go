@@ -25,8 +25,8 @@ const (
 	lumicheraServicePublicKeyPath  = "/config/rsa/publickey"
 	lumicheraServiceRegisterPath   = "/appstore/expand/register"
 	lumicheraServiceUnregisterPath = "/appstore/expand/register/delete"
-	lumicheraServiceHTTPTimeout   = 15 * time.Second
-	maxLumicheraServiceErrBody    = 2048
+	lumicheraServiceHTTPTimeout    = 15 * time.Second
+	maxLumicheraServiceErrBody     = 2048
 )
 
 var appIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)

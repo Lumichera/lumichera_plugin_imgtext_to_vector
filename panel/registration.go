@@ -190,18 +190,18 @@ func (r *RegistrationManager) buildPendingSnapshot(targetURL string, m *Manifest
 		return nil, ErrServiceKeyReq
 	}
 	return &RegistrationSnapshot{
-		LumicheraServiceURL:          normTarget,
-		ServiceURL:      advURL,
-		Token:           tok,
-		ID:              m.ID,
-		Name:            m.Name,
-		Type:            m.Type,
-		Version:         m.Version,
-		ProtocolVersion: m.ProtocolVersion,
-		Author:          m.Author,
-		Description:     m.Description,
-		Homepage:        m.Homepage,
-		IconSHA256:      m.IconSHA256,
+		LumicheraServiceURL: normTarget,
+		ServiceURL:          advURL,
+		Token:               tok,
+		ID:                  m.ID,
+		Name:                m.Name,
+		Type:                m.Type,
+		Version:             m.Version,
+		ProtocolVersion:     m.ProtocolVersion,
+		Author:              m.Author,
+		Description:         m.Description,
+		Homepage:            m.Homepage,
+		IconSHA256:          m.IconSHA256,
 	}, nil
 }
 
@@ -875,10 +875,10 @@ func (r *RegistrationManager) UnregisterAllBeforeStop(parentCtx context.Context)
 	// Step 3: Re-read config AFTER workers exit (or timeout) to capture all active and orphan snapshots!
 	cfg := r.store.Get()
 	type item struct {
-		targetURL  string
-		gen     int64
-		snap    *RegistrationSnapshot
-		orphans []OrphanSnapshot
+		targetURL string
+		gen       int64
+		snap      *RegistrationSnapshot
+		orphans   []OrphanSnapshot
 	}
 	var pending []item
 	for _, t := range cfg.LumicheraServiceTargets {
