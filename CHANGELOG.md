@@ -2,14 +2,14 @@
 
 [简体中文](CHANGELOG.zh-CN.md)
 
-## Unreleased (Candidate - External Architecture Migration)
+## 1.0.0 (Released)
 
-> **Release Gate Notice**: Git metadata, release Tag, Registry confirmation, real local weight verification, and target Lumichera host acceptance are still pending. Only candidate artifacts (`candidate-...zip`) may be generated until all gates are satisfied.
+> **Release notice**: `1.0.0` is released and published in the Registry (tag `v1.0.0`). Any outstanding acceptance items follow the release notes and acceptance records; no specific platform or host version compatibility range is claimed until reproducible evidence is added.
 
 ### Changed / Added
 
 - Licensed the project-owned code, documentation, and plugin icon under Apache-2.0 and added the license to the repository and registration package source.
-- Corrected the external manifest, registration panel, and candidate builder to use the standard `ImageTextToVector` capability type. Existing registrations using the previous type require a host and Registry migration plan before deployment.
+- Corrected the external manifest, registration panel, and candidate builder to use the standard `ImageTextToVector` capability type. No release before `1.0.0` ever used the previous type; environments that installed an old candidate package must unregister it before installing `1.0.0`.
 
 - **Manifest & Identity Single Source of Truth**:
   - Switched `lumichera_plugin_imgtext_to_vector/manifest.json` from `managed` to `external` and removed the `runtime` block.

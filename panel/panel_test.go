@@ -14,7 +14,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -102,21 +101,31 @@ func TestFetchPublicKeyFormats(t *testing.T) {
 func TestExternalRegisterAndUnregister(t *testing.T) {
 	priv, pub := testRSAKeys(t)
 	var seenMethod string
+	var seenPath string
 	var gotPayload ExternalRegisterRequest
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/config/rsa/publickey":
 			_ = json.NewEncoder(w).Encode(map[string]any{"Data": map[string]any{"publickey": string(pub)}})
-		case "/appstore/expand/register":
+		case "/appstore/expand/register", "/appstore/expand/register/delete":
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
 			seenMethod = r.Method
-			raw, _ := io.ReadAll(r.Body)
-			vals, err := url.ParseQuery(string(raw))
-			if err != nil {
+			seenPath = r.URL.Path
+			if err := r.ParseForm(); err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			plain, err := DecryptHybrid(vals.Get("info"), priv)
+			info := r.PostFormValue("info")
+			if info == "" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"Message":"Info parameter is required."}`)
+				return
+			}
+			plain, err := DecryptHybrid(info, priv)
 			if err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				return
@@ -151,8 +160,8 @@ func TestExternalRegisterAndUnregister(t *testing.T) {
 	if err := cli.Register(context.Background(), ts.URL, req); err != nil {
 		t.Fatalf("Register: %v", err)
 	}
-	if seenMethod != http.MethodPost {
-		t.Fatalf("method=%s want POST", seenMethod)
+	if seenMethod != http.MethodPost || seenPath != "/appstore/expand/register" {
+		t.Fatalf("got %s %s, want POST /appstore/expand/register", seenMethod, seenPath)
 	}
 	if gotPayload.ID != DefaultPluginID || gotPayload.URL != "http://192.168.1.20:18080" || gotPayload.Key != "unique-secret-key" || gotPayload.Version != "1.0.0" || gotPayload.ProtocolVersion != "1" {
 		t.Fatalf("unexpected payload: %+v", gotPayload)
@@ -165,8 +174,8 @@ func TestExternalRegisterAndUnregister(t *testing.T) {
 	if err := cli.Unregister(context.Background(), ts.URL, req); err != nil {
 		t.Fatalf("Unregister: %v", err)
 	}
-	if seenMethod != http.MethodDelete {
-		t.Fatalf("method=%s want DELETE", seenMethod)
+	if seenMethod != http.MethodPost || seenPath != "/appstore/expand/register/delete" {
+		t.Fatalf("got %s %s, want POST /appstore/expand/register/delete", seenMethod, seenPath)
 	}
 }
 
@@ -321,19 +330,25 @@ func TestRefreshStatusWaitsForChildListenPort(t *testing.T) {
 
 func TestServerEndToEndWithMockLumicheraService(t *testing.T) {
 	priv, pub := testRSAKeys(t)
-	var methods []string
+	var calls []string
 	mockService := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/config/rsa/publickey":
 			_ = json.NewEncoder(w).Encode(map[string]any{"Data": map[string]any{"publickey": string(pub)}})
-		case "/appstore/expand/register":
-			raw, _ := io.ReadAll(r.Body)
-			vals, _ := url.ParseQuery(string(raw))
-			if _, err := DecryptHybrid(vals.Get("info"), priv); err != nil {
+		case "/appstore/expand/register", "/appstore/expand/register/delete":
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			if err := r.ParseForm(); err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			methods = append(methods, r.Method)
+			if _, err := DecryptHybrid(r.PostFormValue("info"), priv); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			calls = append(calls, r.Method+" "+r.URL.Path)
 			w.WriteHeader(http.StatusOK)
 		default:
 			http.NotFound(w, r)
@@ -415,7 +430,15 @@ func TestServerEndToEndWithMockLumicheraService(t *testing.T) {
 		}
 	}
 
-	// 2. Seed an orphan snapshot and clean it via POST /api/lumichera_service/0/cleanup-orphans
+	// 2. Removed /cleanup-orphans route MUST return 404; unregister MUST clean both active and orphan snapshots
+	resp, err = http.Post(panelTS.URL+"/api/lumichera_service/0/cleanup-orphans", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("removed cleanup-orphans route expected 404, got %d", resp.StatusCode)
+	}
 	_, err = store.Update(func(c *Config) error {
 		c.LumicheraServiceTargets[0].OrphanSnapshots = []OrphanSnapshot{
 			{
@@ -439,19 +462,8 @@ func TestServerEndToEndWithMockLumicheraService(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp, err = http.Post(panelTS.URL+"/api/lumichera_service/0/cleanup-orphans", "application/json", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("cleanup-orphans status=%d", resp.StatusCode)
-	}
-	if len(store.Get().LumicheraServiceTargets[0].OrphanSnapshots) != 0 {
-		t.Fatalf("expected orphan snapshots cleared")
-	}
 
-	// 3. Unregister (disables auto_restore)
+	// 3. Unregister (cleans active + orphan snapshots and disables auto_restore)
 	resp, err = http.Post(panelTS.URL+"/api/lumichera_service/0/unregister", "application/json", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -459,6 +471,9 @@ func TestServerEndToEndWithMockLumicheraService(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("unregister status=%d", resp.StatusCode)
+	}
+	if len(store.Get().LumicheraServiceTargets[0].OrphanSnapshots) != 0 {
+		t.Fatalf("expected orphan snapshots cleared on unregister")
 	}
 	if store.Get().LumicheraServiceTargets[0].AutoRestore {
 		t.Fatalf("explicit unregister must disable auto_restore")
@@ -483,9 +498,99 @@ func TestServerEndToEndWithMockLumicheraService(t *testing.T) {
 		t.Fatalf("delete status=%d", resp.StatusCode)
 	}
 
-	wantMethods := []string{http.MethodPost, http.MethodDelete, http.MethodDelete, http.MethodPost, http.MethodDelete}
-	if strings.Join(methods, ",") != strings.Join(wantMethods, ",") {
-		t.Fatalf("methods=%v want %v", methods, wantMethods)
+	wantCalls := []string{
+		"POST /appstore/expand/register",
+		"POST /appstore/expand/register/delete",
+		"POST /appstore/expand/register/delete",
+		"POST /appstore/expand/register",
+		"POST /appstore/expand/register/delete",
+	}
+	if strings.Join(calls, ",") != strings.Join(wantCalls, ",") {
+		t.Fatalf("calls=%v want %v", calls, wantCalls)
+	}
+}
+
+func TestServerDeleteReturnsCanForceOnUnregisterFailure(t *testing.T) {
+	_, pub := testRSAKeys(t)
+	failDelete := false
+	mockService := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/config/rsa/publickey":
+			_ = json.NewEncoder(w).Encode(map[string]any{"Data": map[string]any{"publickey": string(pub)}})
+		case "/appstore/expand/register":
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		case "/appstore/expand/register/delete":
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			if failDelete {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"Message":"Info parameter is required."}`)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(mockService.Close)
+
+	pkgDir := writeValidTestPackage(t, validExternalManifestJSON)
+	store, err := OpenConfigStore(filepath.Join(t.TempDir(), "panel-config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svcCli := NewLumicheraServiceClient()
+	svcCli.HTTP = mockService.Client()
+	srv := NewServer(store, NewServiceManager(store, pkgDir), svcCli, pkgDir)
+	panelTS := httptest.NewServer(srv.Handler())
+	t.Cleanup(panelTS.Close)
+
+	resp, err := http.Post(panelTS.URL+"/api/lumichera_service/register", "application/json", strings.NewReader(`{"name":"测试宿主","url":"`+mockService.URL+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("register status=%d", resp.StatusCode)
+	}
+
+	failDelete = true
+	reqDel, _ := http.NewRequest(http.MethodDelete, panelTS.URL+"/api/lumichera_service/0", nil)
+	resp, err = http.DefaultClient.Do(reqDel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var failBody struct {
+		OK       bool   `json:"ok"`
+		Error    string `json:"error"`
+		CanForce bool   `json:"can_force"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&failBody)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict || failBody.OK || !failBody.CanForce {
+		t.Fatalf("expected 409 with can_force=true, got status=%d body=%+v", resp.StatusCode, failBody)
+	}
+	if len(store.Get().LumicheraServiceTargets) != 1 {
+		t.Fatalf("target must be retained after failed non-forced delete")
+	}
+
+	reqForce, _ := http.NewRequest(http.MethodDelete, panelTS.URL+"/api/lumichera_service/0?force=true", nil)
+	resp, err = http.DefaultClient.Do(reqForce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("forced delete status=%d", resp.StatusCode)
+	}
+	if len(store.Get().LumicheraServiceTargets) != 0 {
+		t.Fatalf("expected target removed after forced delete")
 	}
 }
 

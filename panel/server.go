@@ -117,7 +117,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/lumichera_service/register", api(s.handleLumicheraServiceAddAndRegister))
 	mux.HandleFunc("/api/lumichera_service/{i}/register", api(s.handleLumicheraServiceReregister))
 	mux.HandleFunc("/api/lumichera_service/{i}/unregister", api(s.handleLumicheraServiceUnregister))
-	mux.HandleFunc("/api/lumichera_service/{i}/cleanup-orphans", api(s.handleLumicheraServiceCleanupOrphans))
 	mux.HandleFunc("/api/lumichera_service/{i}", api(s.handleLumicheraServiceDelete))
 	return mux
 }
@@ -590,37 +589,6 @@ func (s *Server) handleLumicheraServiceUnregister(w http.ResponseWriter, r *http
 	})
 }
 
-func (s *Server) handleLumicheraServiceCleanupOrphans(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	idx, ok := parseIndex(r)
-	if !ok {
-		writeErr(w, http.StatusBadRequest, "lumichera_service 目标不存在")
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-	defer cancel()
-	if err := s.reg.CleanupOrphans(ctx, idx); err != nil {
-		status := http.StatusBadGateway
-		if errors.Is(err, ErrTargetNotFound) {
-			status = http.StatusBadRequest
-		}
-		writeJSON(w, status, map[string]any{
-			"ok":    false,
-			"error": formatLumicheraServiceError(err),
-			"state": s.statePayload(),
-		})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":      true,
-		"message": "残留远端注册快照已清理完成",
-		"state":   s.statePayload(),
-	})
-}
-
 func (s *Server) handleLumicheraServiceDelete(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodDelete {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -640,15 +608,16 @@ func (s *Server) handleLumicheraServiceDelete(w http.ResponseWriter, r *http.Req
 			status = http.StatusBadRequest
 		}
 		writeJSON(w, status, map[string]any{
-			"ok":    false,
-			"error": formatLumicheraServiceError(err),
-			"state": s.statePayload(),
+			"ok":        false,
+			"error":     formatLumicheraServiceError(err),
+			"can_force": !force && errors.Is(err, ErrUnregisterBeforeDel),
+			"state":     s.statePayload(),
 		})
 		return
 	}
 	msg := "已移除 lumichera_service 目标"
 	if force {
-		msg = "已强制清理本地 lumichera_service 目标记录（如远端仍有残留请人工核查）"
+		msg = "已强制删除本地 lumichera_service 目标记录（如远端仍有残留请人工核查）"
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
@@ -674,7 +643,7 @@ func formatLumicheraServiceError(err error) string {
 	case errors.Is(err, ErrLumicheraServiceProbeFailed):
 		return "lumichera_service 探活异常（500，等待人工检查）：服务模型状态可能为 failed（" + err.Error() + "）"
 	case errors.Is(err, ErrUnregisterBeforeDel):
-		return "注销或残留清理失败，已保留目标与旧快照以便重试；如确认远端已清理可使用强制清理（" + err.Error() + "）"
+		return "注销或残留清理失败，已保留目标与旧快照以便重试；如确认远端已清理可选择强制删除本地记录（" + err.Error() + "）"
 	default:
 		return err.Error()
 	}

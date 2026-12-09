@@ -72,13 +72,22 @@
     button.danger { background: rgba(239,68,68,.18); color: #fca5a5; border-color: rgba(239,68,68,.4); }
     button.danger:hover { background: rgba(239,68,68,.3); }
     button:disabled { opacity: .45; cursor: not-allowed; }
+    button.mini { padding: 2px 8px; font-size: 11px; margin-top: 4px; }
     .toast {
-      padding: 10px 14px; border-radius: 8px; font-size: 13px; margin-bottom: 14px; display: none;
-      border: 1px solid var(--border); background: #1e293b;
+      position: fixed; top: 50%; left: 50%; transform: translate(-50%, calc(-50% - 8px));
+      z-index: 1000; max-width: min(560px, calc(100vw - 32px));
+      padding: 10px 14px; border-radius: 8px; font-size: 13px;
+      border: 1px solid var(--border); background: #0b1220;
+      box-shadow: 0 8px 24px rgba(2, 6, 23, .75);
+      opacity: 0; pointer-events: none; visibility: hidden;
+      transition: opacity .18s ease, transform .18s ease, visibility .18s;
     }
-    .toast.show { display: block; }
-    .toast.ok { border-color: rgba(34,197,94,.5); background: rgba(34,197,94,.12); color: #bbf7d0; }
-    .toast.err { border-color: rgba(239,68,68,.5); background: rgba(239,68,68,.12); color: #fecaca; }
+    .toast.show {
+      opacity: 1; visibility: visible;
+      transform: translate(-50%, -50%);
+    }
+    .toast.ok { border-color: rgba(34,197,94,.65); background: #052e16; color: #bbf7d0; }
+    .toast.err { border-color: rgba(239,68,68,.7); background: #450a0a; color: #fecaca; }
     .warn-box {
       padding: 10px 12px; border-radius: 8px; font-size: 12px;
       background: rgba(245,158,11,.15); border: 1px solid rgba(245,158,11,.4); color: #fde68a;
@@ -117,7 +126,7 @@
     </header>
 
     <div id="manifestErr" class="err-box" style="display:none"></div>
-    <div id="toast" class="toast"></div>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
     <div class="grid">
       <section class="card">
@@ -199,7 +208,7 @@
           <label>监听端口（0 = 自动分配）
             <input type="number" id="cfgPort" min="0" max="65535" />
           </label>
-          <label>对外上报地址（变更时先旧 DELETE 再新 POST）
+          <label>对外上报地址（变更时先注销旧快照再注册新快照）
             <input type="text" id="cfgAdv" placeholder="例如 http://192.168.1.20:18080" />
           </label>
           <label>Torch 设备策略
@@ -235,7 +244,7 @@
       <section class="card full">
         <h2>
           <span>Lumichera 服务 External 注册状态机（desired / current / generation）</span>
-          <span class="badge ok">旧快照先 DELETE 再新 POST</span>
+          <span class="badge ok">先注销旧快照，再注册新快照</span>
         </h2>
         <p class="hint">
           <code>current_state</code> 仅代表面板最近成功应用的本地状态，不等同于 lumichera_service 实时状态。
@@ -276,6 +285,7 @@
     let loadingModel = false;
     let serviceAction = '';
     let serviceActionRevision = 0;
+    let serviceTargets = [];
 
     function showToast(msg, isErr = false) {
       const el = document.getElementById('toast');
@@ -314,7 +324,10 @@
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok || data.ok === false) {
         if (data.state) render(data.state);
-        throw new Error(data.error || ('HTTP ' + resp.status));
+        const err = new Error(data.error || ('HTTP ' + resp.status));
+        err.status = resp.status;
+        err.data = data;
+        throw err;
       }
       return data;
     }
@@ -488,6 +501,7 @@
       const tbody = document.getElementById('serviceRows');
       tbody.innerHTML = '';
       const targets = cfg.lumichera_service_targets || [];
+      serviceTargets = targets;
       if (targets.length === 0) {
         tbody.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">尚未添加 lumichera_service 主程序</td></tr>';
       } else {
@@ -516,15 +530,20 @@
             ? `<div style="color:#fca5a5">${escapeHtml(t.last_error)}</div>`
             : `<div class="sub">${escapeHtml(t.last_sync || '-')}</div>`;
 
+          const hasSyncInfo = !!(t.last_sync || t.last_error || t.retry_attempt > 0 || t.next_retry_at);
+          const copyBtn = hasSyncInfo
+            ? `<div><button class="mini" title="复制该目标的最近同步与错误信息" onclick="copySyncInfo(${idx})">复制</button></div>`
+            : '';
+
           const orphanTag = t.orphan_count > 0
             ? `<div class="sub"><span class="badge err">存在 ${t.orphan_count} 项过期残留远端快照待清理</span></div>`
             : '';
-          const orphanBtn = t.orphan_count > 0
-            ? `<button onclick="cleanupOrphans(${idx})">清理残留快照</button>`
-            : '';
-          const forceBtn = (t.has_active_snapshot || !!t.pending_snapshot || t.orphan_count > 0) && t.last_error
-            ? `<button class="danger" onclick="deleteLumicheraService(${idx}, true)">强制清理</button>`
-            : '';
+          const canUnregister = t.current_state !== 'unregistered' ||
+            t.desired_state === 'registered' ||
+            !!t.auto_restore ||
+            !!t.has_active_snapshot ||
+            !!t.pending_snapshot ||
+            t.orphan_count > 0;
 
           tr.innerHTML = `
             <td>
@@ -543,13 +562,12 @@
             <td>
               ${retryInfo}
               ${errInfo}
+              ${copyBtn}
             </td>
             <td class="row">
               <button class="primary" ${man.valid ? '' : 'disabled'} onclick="reregisterLumicheraService(${idx})">重新注册</button>
-              <button onclick="unregisterLumicheraService(${idx})">注销</button>
-              ${orphanBtn}
-              <button class="danger" onclick="deleteLumicheraService(${idx}, false)">删除记录</button>
-              ${forceBtn}
+              <button ${canUnregister ? '' : 'disabled'} onclick="unregisterLumicheraService(${idx})">注销</button>
+              <button class="danger" onclick="deleteLumicheraService(${idx})">删除</button>
             </td>`;
           tbody.appendChild(tr);
         });
@@ -629,6 +647,40 @@
       navigator.clipboard?.writeText(val).then(() => showToast('新 Token 已复制'));
     }
 
+    function copyText(text, okMsg) {
+      const fallback = () => {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand('copy'); } finally { ta.remove(); }
+        showToast(okMsg);
+      };
+      if (navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(text).then(() => showToast(okMsg)).catch(fallback);
+      } else {
+        fallback();
+      }
+    }
+
+    function copySyncInfo(idx) {
+      const t = (serviceTargets || [])[idx];
+      if (!t) return;
+      const lines = [
+        `目标: ${t.name || '-'} <${t.url}>`,
+        `状态: ${t.current_state || 'unknown'} (desired=${t.desired_state || '-'}, gen=${t.generation}/${t.applied_generation})`,
+        `最近同步: ${t.last_sync || '-'}`,
+      ];
+      if (t.retry_attempt > 0) {
+        lines.push(`重试: 第 ${t.retry_attempt} 次${t.next_retry_at ? ' · 下次 ' + t.next_retry_at : ''}`);
+      }
+      lines.push(`错误: ${t.last_error || '-'}`);
+      copyText(lines.join('\n'), '最近同步与错误已复制');
+    }
+
     function dismissOnceToken() {
       document.getElementById('tokenOnceInput').value = '';
       document.getElementById('tokenOnceBox').style.display = 'none';
@@ -678,15 +730,21 @@
 
     async function reregisterLumicheraService(i) { await act(`/api/lumichera_service/${i}/register`); }
     async function unregisterLumicheraService(i) { await act(`/api/lumichera_service/${i}/unregister`); }
-    async function cleanupOrphans(i) { await act(`/api/lumichera_service/${i}/cleanup-orphans`); }
-    async function deleteLumicheraService(i, force) {
-      if (force && !confirm('强制清理仅删除本地记录，不会清除远端 lumichera_service 可能残留的注册，确认继续？')) return;
+    async function deleteLumicheraService(i, force = false) {
       try {
         const qs = force ? '?force=true' : '';
         const res = await api(`/api/lumichera_service/${i}${qs}`, 'DELETE');
         if (res.state) render(res.state);
         if (res.message) showToast(res.message);
-      } catch (e) { showToast(e.message, true); }
+      } catch (e) {
+        if (!force && e.data?.can_force) {
+          const msg = `${e.message}\n\n强制删除仅移除本地记录，不会清除远端 lumichera_service 可能残留的注册，是否继续强制删除？`;
+          if (confirm(msg)) {
+            return deleteLumicheraService(i, true);
+          }
+        }
+        showToast(e.message, true);
+      }
     }
 
     refresh();

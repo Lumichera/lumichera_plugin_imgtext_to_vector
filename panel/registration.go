@@ -483,21 +483,6 @@ func (r *RegistrationManager) UnregisterTarget(ctx context.Context, idx int) err
 	return nil
 }
 
-// CleanupOrphans attempts compensating DELETE for all non-active persisted orphan snapshots on target idx.
-func (r *RegistrationManager) CleanupOrphans(ctx context.Context, idx int) error {
-	cfg := r.store.Get()
-	if idx < 0 || idx >= len(cfg.LumicheraServiceTargets) {
-		return ErrTargetNotFound
-	}
-	targetURL := cfg.LumicheraServiceTargets[idx].URL
-	gen := cfg.LumicheraServiceTargets[idx].Generation
-	if err := r.cleanupOrphansByURL(ctx, targetURL, false); err != nil {
-		return err
-	}
-	r.finalizeUnregisteredIfClean(targetURL, gen)
-	return nil
-}
-
 // RecoverPendingCleanups attempts to clean up stale persisted orphan snapshots across all targets
 // (for example, after a panel restart following a timed-out shutdown).
 // For targets with desired_state=registered, any orphan whose binding matches the current active,
@@ -1186,6 +1171,10 @@ func (r *RegistrationManager) reconcileOnce(ctx context.Context, targetURL strin
 					cur.LastSync = time.Now().Format(time.RFC3339)
 					cur.LastError = "orphan snapshot cleanup failed before register: " + formatLumicheraServiceError(oErr)
 					cur.CurrentState = CurrentUnknown
+					if !retryable {
+						cur.NextRetryAt = ""
+						cur.PendingSnapshot = nil
+					}
 				})
 				return oErr, retryable
 			}
@@ -1210,6 +1199,10 @@ func (r *RegistrationManager) reconcileOnce(ctx context.Context, targetURL strin
 				cur.LastSync = time.Now().Format(time.RFC3339)
 				cur.LastError = "old snapshot unregister failed: " + formatLumicheraServiceError(delErr)
 				cur.CurrentState = CurrentUnknown
+				if !retryable {
+					cur.NextRetryAt = ""
+					cur.PendingSnapshot = nil
+				}
 			})
 			return delErr, retryable
 		}
@@ -1228,7 +1221,12 @@ func (r *RegistrationManager) reconcileOnce(ctx context.Context, targetURL strin
 		r.updateTargetForGeneration(targetURL, gen, func(cur *LumicheraServiceTarget) {
 			cur.LastSync = time.Now().Format(time.RFC3339)
 			cur.LastError = err.Error()
-			cur.CurrentState = CurrentUnknown
+			if cur.ActiveSnapshot != nil || len(cur.OrphanSnapshots) > 0 {
+				cur.CurrentState = CurrentUnknown
+			} else {
+				cur.CurrentState = CurrentUnregistered
+			}
+			cur.PendingSnapshot = nil
 			cur.NextRetryAt = ""
 		})
 		return err, false
@@ -1276,6 +1274,9 @@ func (r *RegistrationManager) reconcileOnce(ctx context.Context, targetURL strin
 			}
 			if !retryable {
 				cur.NextRetryAt = ""
+				if !unknownRemote {
+					cur.PendingSnapshot = nil
+				}
 			}
 		})
 		return regErr, retryable

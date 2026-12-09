@@ -2,14 +2,14 @@
 
 [English](CHANGELOG.md)
 
-## 未发布（候选版本，迁移至 External 架构）
+## 1.0.0（已发布）
 
-> **发布门槛**：Git 元数据、发布标签、Registry 确认、真实本地权重校验和目标 Lumichera 宿主验收仍待完成。在满足全部门槛前，仅可生成候选制品（`candidate-...zip`）。
+> **发布说明**：`1.0.0` 已发布并由 Registry 收录（tag `v1.0.0`）。未完成的验收项以 Release 说明与验收记录为准；在补充可复现证据前，不声明具体平台或宿主版本兼容范围。
 
 ### 变更与新增
 
 - 项目自有代码、文档和插件图标采用 Apache-2.0 许可，并将许可证加入仓库与登记包源目录。
-- 修正 External Manifest、登记面板和候选包构建器，统一使用标准能力类型 `ImageTextToVector`。使用旧类型的现有登记须在部署前与宿主及 Registry 确定迁移方案。
+- 修正 External Manifest、登记面板和候选包构建器，统一使用标准能力类型 `ImageTextToVector`。该类型从未以 `1.0.0` 之前的版本发布；曾安装旧候选包的环境须先注销，再安装 `1.0.0`。
 
 - **Manifest 与插件身份的唯一数据源**
   - 将 `lumichera_plugin_imgtext_to_vector/manifest.json` 由 `managed` 改为 `external`，并移除 `runtime` 区块。

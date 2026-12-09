@@ -25,4 +25,4 @@ The manifest is the sole source of plugin identity.
 
 ## Compatibility
 
-> The current build is a **candidate artifact**. Compatibility claims for platforms and host versions require acceptance testing on the target Lumichera host, covering installation, registration, recovery after disconnection, token and URL rotation, offline loading with real model weights, and rollback.
+> This project is released and listed in the Registry; the version is defined by `manifest.json` and the Release page. No platform or host version compatibility range is claimed here without measured evidence; actual compatibility follows the release notes and acceptance records.

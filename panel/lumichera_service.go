@@ -22,8 +22,9 @@ const (
 	ExpandPluginType = "ImageTextToVector"
 	DefaultPluginID  = "lumichera_plugin_imgtext_to_vector"
 
-	lumicheraServicePublicKeyPath = "/config/rsa/publickey"
-	lumicheraServiceRegisterPath  = "/appstore/expand/register"
+	lumicheraServicePublicKeyPath  = "/config/rsa/publickey"
+	lumicheraServiceRegisterPath   = "/appstore/expand/register"
+	lumicheraServiceUnregisterPath = "/appstore/expand/register/delete"
 	lumicheraServiceHTTPTimeout   = 15 * time.Second
 	maxLumicheraServiceErrBody    = 2048
 )
@@ -177,7 +178,8 @@ type ExternalRegisterRequest struct {
 	Homepage        string `json:"homepage"`
 }
 
-// LumicheraServiceClient handles hybrid-encrypted POST/DELETE /appstore/expand/register calls.
+// LumicheraServiceClient handles hybrid-encrypted POST /appstore/expand/register
+// and POST /appstore/expand/register/delete calls.
 type LumicheraServiceClient struct {
 	HTTP *http.Client
 }
@@ -325,15 +327,15 @@ func decodePublicKeyField(raw json.RawMessage) ([]byte, error) {
 
 // Register sends POST /appstore/expand/register.
 func (c *LumicheraServiceClient) Register(ctx context.Context, targetURL string, req ExternalRegisterRequest) error {
-	return c.send(ctx, http.MethodPost, targetURL, req, true)
+	return c.send(ctx, http.MethodPost, lumicheraServiceRegisterPath, targetURL, req, true)
 }
 
-// Unregister sends DELETE /appstore/expand/register.
+// Unregister sends POST /appstore/expand/register/delete.
 func (c *LumicheraServiceClient) Unregister(ctx context.Context, targetURL string, req ExternalRegisterRequest) error {
-	return c.send(ctx, http.MethodDelete, targetURL, req, false)
+	return c.send(ctx, http.MethodPost, lumicheraServiceUnregisterPath, targetURL, req, false)
 }
 
-func (c *LumicheraServiceClient) send(ctx context.Context, method, targetURL string, req ExternalRegisterRequest, requireIcon bool) error {
+func (c *LumicheraServiceClient) send(ctx context.Context, method, path, targetURL string, req ExternalRegisterRequest, requireIcon bool) error {
 	base, err := NormalizeHTTPURL(targetURL)
 	if err != nil {
 		return err
@@ -391,7 +393,7 @@ func (c *LumicheraServiceClient) send(ctx context.Context, method, targetURL str
 	}
 
 	form := url.Values{"info": {info}}
-	httpReq, err := http.NewRequestWithContext(ctx, method, base+lumicheraServiceRegisterPath, strings.NewReader(form.Encode()))
+	httpReq, err := http.NewRequestWithContext(ctx, method, base+path, strings.NewReader(form.Encode()))
 	if err != nil {
 		return err
 	}

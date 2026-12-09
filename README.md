@@ -10,6 +10,6 @@
 - [Apache-2.0 许可证](LICENSE)及[授权范围](LICENSE-STATUS.md)
 - [版本变更](CHANGELOG.zh-CN.md)
 
-Python 服务依赖 Python 3.10–3.13 和本地 Chinese-CLIP 模型；管理面板使用 Go。环境安装、构建和启动命令见部署指南。登记包可使用 `python scripts/build_candidate.py` 构建，输出为候选制品。
+Python 服务依赖 Python 3.10–3.13 和本地 Chinese-CLIP 模型；管理面板使用 Go。环境安装、构建和启动命令见部署指南。登记包可使用 `python scripts/build_candidate.py` 构建；正式发布需加 `--include-license` 以在 ZIP 中附带 `LICENSE`（见[授权范围](LICENSE-STATUS.md)）。
 
-当前尚未完成目标宿主与真实模型验收、正式 Release 和 Registry 审批。旧登记若使用 `LumicheraPluginImgTextToVector` 类型，须先与宿主及 Registry 确认类型切换方案。
+本项目已发布并经 Registry 收录，具体版本号以 `manifest.json` 和 Release 页面为准。宿主与真实模型验收的结论以 Release 说明和验收记录为准；在补充可复现的验收证据前，不声明具体平台或宿主版本兼容范围。若曾用已废弃类型（`LumicheraPluginImgTextToVector`）安装或注册过候选包，须先注销并确认宿主侧无残留，再按 `manifest.json` 声明的身份安装并注册；面板在加载 `manifest.json` 时会直接拒绝该类型。

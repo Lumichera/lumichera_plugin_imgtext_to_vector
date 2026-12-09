@@ -8,7 +8,7 @@ This guide covers standalone deployment, verification, and registration of the e
 
 ## 1. Deployment scope
 
-- The Lumichera host installs a minimal `external` registration ZIP containing `manifest.json`, `icon.png`, `README.md`, and `DEPLOYMENT.md`. The ZIP may include `LICENSE` after licensing is confirmed.
+- The Lumichera host installs a minimal `external` registration ZIP containing `manifest.json`, `icon.png`, `README.md`, `DEPLOYMENT.md`, and `LICENSE`. A formal package must include `LICENSE`; build it with `--include-license`.
 - Operators maintain the Python inference service, virtual environment, local model weights, and Go management panel separately from the registration ZIP.
 - Keep real tokens, `lumichera_service` addresses, `panel-config.json`, and model paths out of logs and artifacts.
 
@@ -102,7 +102,7 @@ go run . --listen 127.0.0.1:18090 --config panel-config.json --pkg-dir src
 - The panel uses `src/manifest.json` as the sole source of plugin identity. An invalid manifest produces an error and blocks registration.
 - At startup, the panel decodes `panel-config.json` strictly. It rejects unknown or removed fields, including `nas_targets`, `nas_url`, `plugin_id`, `plugin_name`, `description`, `author`, `homepage`, `registered`, `legacy_registered`, and `legacy_confirmation_required`, and reports the offending field name.
 - If upgrading from a configuration with a nonempty legacy target list, first clean up the old remote registrations or preserve the original binding information and manually convert usable snapshots to the current schema (`lumichera_service_targets`, `lumichera_service_url`, `desired_state`, `current_state`, `auto_restore`). Records containing only old Boolean flags and no frozen snapshots cannot reconstruct past remote bindings automatically from the current URL, token, or manifest.
-- When the token, advertised address, or manifest changes, the panel uses the old frozen snapshot to unregister with `DELETE`. After that succeeds, it registers with `POST` using the new snapshot.
+- When the token, advertised address, or manifest changes, the panel uses the old frozen snapshot to unregister via `POST /appstore/expand/register/delete`. After that succeeds, it registers via `POST /appstore/expand/register` using the new snapshot.
 - Before stopping the service or exiting, the panel cancels retries and unregisters every registered `lumichera_service` target using its old snapshot within a shared deadline.
 - If graceful shutdown of the local inference service times out, the panel attempts to terminate the process forcibly. On Windows, the panel uses a Job Object to clean up the launcher and its child processes. If it still cannot confirm process exit before the deadline, it releases the shutdown restrictions and reports an error. A restart request also stops at this stage.
 

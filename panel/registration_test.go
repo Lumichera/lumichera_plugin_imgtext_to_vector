@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +18,7 @@ import (
 
 type recordedLumicheraServiceCall struct {
 	Method  string
+	Path    string
 	Payload ExternalRegisterRequest
 }
 
@@ -37,10 +37,16 @@ func newMockLumicheraServiceHarness(t *testing.T, handler func(method string, pa
 		switch r.URL.Path {
 		case "/config/rsa/publickey":
 			_ = json.NewEncoder(w).Encode(map[string]any{"Data": map[string]any{"publickey": string(pub)}})
-		case "/appstore/expand/register":
-			raw, _ := io.ReadAll(r.Body)
-			vals, _ := url.ParseQuery(string(raw))
-			plain, err := DecryptHybrid(vals.Get("info"), priv)
+		case "/appstore/expand/register", "/appstore/expand/register/delete":
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			if err := r.ParseForm(); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			plain, err := DecryptHybrid(r.PostFormValue("info"), priv)
 			if err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				return
@@ -50,14 +56,18 @@ func newMockLumicheraServiceHarness(t *testing.T, handler func(method string, pa
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
+			op := http.MethodPost
+			if r.URL.Path == "/appstore/expand/register/delete" {
+				op = http.MethodDelete
+			}
 			h.mu.Lock()
-			h.calls = append(h.calls, recordedLumicheraServiceCall{Method: r.Method, Payload: p})
+			h.calls = append(h.calls, recordedLumicheraServiceCall{Method: op, Path: r.URL.Path, Payload: p})
 			fn := h.handler
 			h.mu.Unlock()
 			status := http.StatusOK
 			body := `{"ok":true}`
 			if fn != nil {
-				status, body = fn(r.Method, p)
+				status, body = fn(op, p)
 			}
 			w.WriteHeader(status)
 			_, _ = io.WriteString(w, body)
@@ -432,14 +442,77 @@ func TestStaleGenerationCompensatingDeleteFailurePersistsOrphan(t *testing.T) {
 		t.Fatalf("expected ErrUnregisterBeforeDel with pending orphan, got %v", err)
 	}
 
-	// Once NAS accepts DELETE, CleanupOrphans removes orphan and restores clean unregistered state
+	// Once NAS accepts DELETE, UnregisterTarget removes orphan and restores clean unregistered state
 	nas.SetHandler(nil)
-	if err := reg.CleanupOrphans(context.Background(), 0); err != nil {
-		t.Fatalf("CleanupOrphans: %v", err)
+	if err := reg.UnregisterTarget(context.Background(), 0); err != nil {
+		t.Fatalf("UnregisterTarget: %v", err)
 	}
 	cleaned := store.Get().LumicheraServiceTargets[0]
 	if len(cleaned.OrphanSnapshots) != 0 || cleaned.CurrentState != CurrentUnregistered {
 		t.Fatalf("expected clean unregistered state after orphan cleanup, got %+v", cleaned)
+	}
+}
+
+func TestDefiniteRejectionClearsPendingSnapshotWithoutFakeOrphans(t *testing.T) {
+	pkgDir := writeValidTestPackage(t, validExternalManifestJSON)
+	nas := newMockLumicheraServiceHarness(t, func(method string, _ ExternalRegisterRequest) (int, string) {
+		if method == http.MethodPost {
+			return http.StatusForbidden, `{"Code":"ErrRegistryIdentity","Message":"plugin requires verified package identity"}`
+		}
+		return http.StatusBadRequest, `{"Message":"DELETE should not be called for never-registered target"}`
+	})
+
+	store, _ := OpenConfigStore(filepath.Join(t.TempDir(), "c.json"))
+	cli := NewLumicheraServiceClient()
+	cli.HTTP = nas.server.Client()
+	reg := NewRegistrationManager(store, NewServiceManager(store, pkgDir), cli, pkgDir)
+
+	if err := reg.AddAndRegister(context.Background(), "NAS", nas.server.URL); !errors.Is(err, ErrLumicheraServiceForbidden) {
+		t.Fatalf("expected ErrLumicheraServiceForbidden, got %v", err)
+	}
+	reg.Wait()
+
+	tgt := store.Get().LumicheraServiceTargets[0]
+	if tgt.CurrentState != CurrentUnregistered {
+		t.Fatalf("expected unregistered after definite 403, got %+v", tgt)
+	}
+	if tgt.PendingSnapshot != nil {
+		t.Fatalf("PendingSnapshot must be cleared after definite non-retryable rejection, got %+v", tgt.PendingSnapshot)
+	}
+	if len(tgt.OrphanSnapshots) != 0 {
+		t.Fatalf("expected zero orphan snapshots after definite 403, got %+v", tgt.OrphanSnapshots)
+	}
+
+	// Changing token and re-attempting registration must NOT promote previous rejected attempt into orphan_snapshots
+	if _, err := store.Update(func(c *Config) error {
+		c.Token = "new-token-after-403"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterTarget(context.Background(), 0); !errors.Is(err, ErrLumicheraServiceForbidden) {
+		t.Fatalf("expected ErrLumicheraServiceForbidden on retry, got %v", err)
+	}
+	reg.Wait()
+	tgt = store.Get().LumicheraServiceTargets[0]
+	if tgt.PendingSnapshot != nil || len(tgt.OrphanSnapshots) != 0 {
+		t.Fatalf("rejected re-register must not create pending or orphan snapshots: pending=%+v orphans=%+v", tgt.PendingSnapshot, tgt.OrphanSnapshots)
+	}
+
+	// Unregister and non-forced delete must succeed cleanly WITHOUT sending any DELETE
+	if err := reg.UnregisterTarget(context.Background(), 0); err != nil {
+		t.Fatalf("UnregisterTarget after definite rejection failed: %v", err)
+	}
+	if err := reg.DeleteTarget(context.Background(), 0, false); err != nil {
+		t.Fatalf("DeleteTarget after definite rejection failed: %v", err)
+	}
+	if len(store.Get().LumicheraServiceTargets) != 0 {
+		t.Fatalf("expected target deleted cleanly")
+	}
+	for _, c := range nas.Calls() {
+		if c.Method == http.MethodDelete {
+			t.Fatalf("unexpected DELETE call for never-registered target: %+v", nas.Calls())
+		}
 	}
 }
 
@@ -637,21 +710,31 @@ func TestStaleGenerationTimeoutAndDisconnectTriggerCompensation(t *testing.T) {
 			switch r.URL.Path {
 			case "/config/rsa/publickey":
 				_ = json.NewEncoder(w).Encode(map[string]any{"Data": map[string]any{"publickey": string(pub)}})
-			case "/appstore/expand/register":
-				raw, _ := io.ReadAll(r.Body)
-				vals, _ := url.ParseQuery(string(raw))
-				plain, err := DecryptHybrid(vals.Get("info"), priv)
+			case "/appstore/expand/register", "/appstore/expand/register/delete":
+				if r.Method != http.MethodPost {
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
+				if err := r.ParseForm(); err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				plain, err := DecryptHybrid(r.PostFormValue("info"), priv)
 				if err != nil {
 					w.WriteHeader(http.StatusBadRequest)
 					return
 				}
 				var p ExternalRegisterRequest
 				_ = json.Unmarshal(plain, &p)
+				op := http.MethodPost
+				if r.URL.Path == "/appstore/expand/register/delete" {
+					op = http.MethodDelete
+				}
 				mu.Lock()
-				calls = append(calls, recordedLumicheraServiceCall{Method: r.Method, Payload: p})
+				calls = append(calls, recordedLumicheraServiceCall{Method: op, Path: r.URL.Path, Payload: p})
 				mu.Unlock()
 
-				if r.Method == http.MethodPost && p.Key == "tok-eof" {
+				if op == http.MethodPost && p.Key == "tok-eof" {
 					select {
 					case applied <- struct{}{}:
 					default:
