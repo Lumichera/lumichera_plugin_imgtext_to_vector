@@ -1,0 +1,14 @@
+* text=auto eol=lf
+
+# 登记包文本制品与构建脚本必须保持 LF，确保跨平台构建摘要一致
+src/manifest.json text eol=lf
+src/*.md text eol=lf
+src/LICENSE text eol=lf
+scripts/*.py text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.go text eol=lf
+
+*.png binary
+*.zip binary
+*.exe binary

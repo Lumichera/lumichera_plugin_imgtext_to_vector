@@ -11,6 +11,8 @@
 - 注销改用 `POST /appstore/expand/register/delete` 并发送冻结的旧快照；注册仍使用 `POST /appstore/expand/register`。
 - 移除面板 `/api/lumichera_service/{i}/cleanup-orphans` 接口。孤立快照改在显式注销与关闭流程中清理；删除失败时返回 `can_force`，允许显式强制删除本地记录。
 - 面板错误提示与界面文案统一改为“删除本地记录”（强制删除时提示需人工核查远端残留）。
+- `scripts/build_candidate.py` 输出官方文件名 `release-assets.json`（原为 `candidate-release-assets.json`），与 Release 附件命名一致；`candidate-metadata.json` 仅本地留档，不再作为发布附件。
+- 登记包改为跨平台字节可复现：文本条目统一 LF、ZIP 使用固定 POSIX 元数据（`create_system=3`、`mode=0600`）。新增 `.gitattributes` 固定换行，Windows 构建不再产生与 Linux 不同的摘要。
 
 ### 新增
 

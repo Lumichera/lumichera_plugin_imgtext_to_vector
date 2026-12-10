@@ -6,7 +6,7 @@
 2. 严禁包含 Python/Go 源码、测试、venv、wheel、模型权重、日志、缓存、panel-config.json、
    models.json、真实 Token 或 lumichera_service 地址；
 3. 严格输出官方 V1 release-assets.json（schema_version=1 + 非空 artifacts[{file, os, arch}]），
-   同时将候选标记、artifact_sha256、pending_release_gates 写入独立的 candidate-metadata.json；
+   同时将候选标记、artifact_sha256、pending_release_gates 写入独立的 candidate-metadata.json（仅本地留档，不上传 Release）；
 4. name 按 UTF-8 字节数 <= 32 校验，icon.png 校验 IHDR 尺寸 <= 1024x1024；
 5. 仅使用 artifact_sha256 命名 ZIP 附件摘要，严禁与 dependency_lock_sha256 或 model_weight_sha256 混用。
 """
@@ -49,6 +49,15 @@ STATIC_DOC_WHITELIST = (
     "README.md",
 )
 
+BINARY_ARTIFACT_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico")
+RELEASE_ASSETS_FILE = "release-assets.json"
+CANDIDATE_METADATA_FILE = "candidate-metadata.json"
+
+# 固定 zip 元数据，保证跨平台（Windows/Linux）字节可复现
+ZIP_FIXED_DATE_TIME = (2026, 1, 1, 0, 0, 0)
+ZIP_FILE_MODE = 0o600
+ZIP_CREATE_SYSTEM_UNIX = 3
+
 MAX_ZIP_FILES = 16
 MAX_UNPACKED_BYTES = 5 * 1024 * 1024  # 5 MiB
 
@@ -89,6 +98,27 @@ def _is_safe_rel_path(path_str: str) -> bool:
     if any(p in ("", ".", "..") for p in parts):
         return False
     return True
+
+
+def _normalize_text_bytes(data: bytes) -> bytes:
+    """将 CRLF 归一为 LF，避免 Windows (core.autocrlf) 产出与 Linux 不同的制品摘要。"""
+    return data.replace(b"\r\n", b"\n")
+
+
+def _read_artifact_bytes(src: Path, *, is_binary: bool) -> bytes:
+    data = src.read_bytes()
+    return data if is_binary else _normalize_text_bytes(data)
+
+
+def _write_deterministic_zip(zip_path: Path, entries: list[tuple[str, bytes]]) -> None:
+    """写出跨平台字节一致的 ZIP：固定时间戳、POSIX 权限位与 create_system。"""
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for rel, payload in entries:
+            zi = zipfile.ZipInfo(filename=rel, date_time=ZIP_FIXED_DATE_TIME)
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zi.create_system = ZIP_CREATE_SYSTEM_UNIX
+            zi.external_attr = ZIP_FILE_MODE << 16
+            zf.writestr(zi, payload)
 
 
 def _parse_png_dimensions(data: bytes) -> tuple[int, int]:
@@ -263,13 +293,13 @@ def build_candidate(
     zip_name = f"candidate-{EXPECTED_ID}-{version}-any-any.zip"
     zip_path = out_dir / zip_name
 
-    # Deterministic zip creation (sorted entries, fixed timestamp)
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for rel in sorted(whitelist):
-            src = pkg_dir / Path(rel)
-            zi = zipfile.ZipInfo(filename=rel, date_time=(2026, 1, 1, 0, 0, 0))
-            zi.compress_type = zipfile.ZIP_DEFLATED
-            zf.writestr(zi, src.read_bytes())
+    # Deterministic zip creation (sorted entries, fixed timestamp, POSIX metadata, LF text)
+    entries: list[tuple[str, bytes]] = []
+    for rel in sorted(whitelist):
+        src = pkg_dir / Path(rel)
+        is_binary = Path(rel).suffix.lower() in BINARY_ARTIFACT_SUFFIXES
+        entries.append((rel, _read_artifact_bytes(src, is_binary=is_binary)))
+    _write_deterministic_zip(zip_path, entries)
 
     zip_bytes = zip_path.read_bytes()
     artifact_sha256 = hashlib.sha256(zip_bytes).hexdigest()
@@ -285,8 +315,10 @@ def build_candidate(
             }
         ],
     }
-    assets_path = out_dir / "candidate-release-assets.json"
-    assets_path.write_text(json.dumps(v1_assets_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    assets_path = out_dir / RELEASE_ASSETS_FILE
+    assets_path.write_text(
+        json.dumps(v1_assets_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n"
+    )
 
     # 候选阶段补充元数据写入独立文件
     meta_doc = {
@@ -314,8 +346,10 @@ def build_candidate(
             "target_lumichera_host_install_register_migration_rollback_acceptance",
         ],
     }
-    meta_path = out_dir / "candidate-metadata.json"
-    meta_path.write_text(json.dumps(meta_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    meta_path = out_dir / CANDIDATE_METADATA_FILE
+    meta_path.write_text(
+        json.dumps(meta_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n"
+    )
 
     return zip_path, assets_path, meta_path
 
@@ -378,6 +412,11 @@ def inspect_candidate(
                 except ValueError as e:
                     findings.append(f"invalid icon {icon_name!r}: {e}")
             else:
+                if (
+                    Path(name).suffix.lower() not in BINARY_ARTIFACT_SUFFIXES
+                    and b"\r\n" in data
+                ):
+                    findings.append(f"CRLF line endings in text entry {name!r}; build must use LF for reproducible artifacts")
                 text = data.decode("utf-8", errors="replace")
                 for secret in local_secrets:
                     if secret in text:
@@ -392,7 +431,14 @@ def inspect_candidate(
         if not assets_path.is_file():
             findings.append(f"release-assets.json missing: {assets_path}")
         else:
-            doc = json.loads(assets_path.read_text(encoding="utf-8"))
+            if assets_path.name != RELEASE_ASSETS_FILE:
+                findings.append(
+                    f"release assets file must be named {RELEASE_ASSETS_FILE!r}, got {assets_path.name!r}"
+                )
+            raw_assets = assets_path.read_bytes()
+            if b"\r\n" in raw_assets:
+                findings.append(f"{RELEASE_ASSETS_FILE} must use LF line endings")
+            doc = json.loads(raw_assets.decode("utf-8"))
             if doc.get("schema_version") != 1:
                 findings.append(f"release-assets schema_version must be 1, got {doc.get('schema_version')!r}")
             artifacts = doc.get("artifacts")
@@ -449,15 +495,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--expected-version", default="", help="Optional expected SemVer to verify against manifest.json")
     parser.add_argument("--include-license", action="store_true", help="Include confirmed LICENSE file")
     parser.add_argument("--inspect-only", default="", help="Only inspect an existing candidate ZIP path")
-    parser.add_argument("--assets-json", default="", help="Path to candidate-release-assets.json when using --inspect-only")
+    parser.add_argument("--assets-json", default="", help="Path to release-assets.json when using --inspect-only")
     parser.add_argument("--meta-json", default="", help="Path to candidate-metadata.json when using --inspect-only")
     args = parser.parse_args(argv)
 
     try:
         if args.inspect_only:
-            assets_p = Path(args.assets_json) if args.assets_json else None
+            zip_p = Path(args.inspect_only)
+            assets_p = Path(args.assets_json) if args.assets_json else zip_p.parent / RELEASE_ASSETS_FILE
+            if not args.assets_json and not assets_p.is_file():
+                assets_p = None
             meta_p = Path(args.meta_json) if args.meta_json else None
-            report = inspect_candidate(Path(args.inspect_only), assets_p, meta_p)
+            report = inspect_candidate(zip_p, assets_p, meta_p)
         else:
             zip_path, assets_path, meta_path = build_candidate(
                 Path(args.pkg_dir),

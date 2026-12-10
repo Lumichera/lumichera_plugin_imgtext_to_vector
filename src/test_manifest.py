@@ -156,6 +156,8 @@ class TestExternalExpandManifest(unittest.TestCase):
             self.assertEqual(report["status"], "ok")
 
             # Verify strict official V1 release-assets.json structure
+            self.assertEqual(assets_path.name, "release-assets.json")
+            self.assertNotIn(b"\r\n", assets_path.read_bytes())
             v1_doc = json.loads(assets_path.read_text(encoding="utf-8"))
             self.assertEqual(v1_doc["schema_version"], 1)
             self.assertIn("artifacts", v1_doc)
@@ -178,6 +180,30 @@ class TestExternalExpandManifest(unittest.TestCase):
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     dst.write_bytes(zf.read(name))
             _validate_external_manifest_dir(self, extract_dir)
+
+    def test_builder_is_byte_reproducible_with_crlf_sources(self):
+        """CRLF 源文件与 LF 源文件必须产出完全相同的 ZIP 摘要（Windows 可复现性）。"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            pkg = tmp / "pkg"
+            pkg.mkdir()
+            for rel in EXTERNAL_ZIP_WHITELIST + ("LICENSE",):
+                data = (PKG_DIR / rel).read_bytes()
+                if rel.endswith((".md", ".json")) or rel == "LICENSE":
+                    data = data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+                (pkg / rel).write_bytes(data)
+
+            lf_dir, crlf_dir = tmp / "lf", tmp / "crlf"
+            lf_zip, _, _ = build_candidate.build_candidate(PKG_DIR, lf_dir)
+            crlf_zip, crlf_assets, _ = build_candidate.build_candidate(pkg, crlf_dir)
+            self.assertEqual(hashlib.sha256(lf_zip.read_bytes()).hexdigest(), hashlib.sha256(crlf_zip.read_bytes()).hexdigest())
+            self.assertNotIn(b"\r\n", crlf_assets.read_bytes())
+
+            with zipfile.ZipFile(crlf_zip) as zf:
+                for info in zf.infolist():
+                    self.assertEqual(info.create_system, 3, f"{info.filename}: expected POSIX create_system")
+                    self.assertEqual(info.external_attr >> 16, 0o600, f"{info.filename}: unexpected mode")
+                    self.assertEqual(info.date_time, (2026, 1, 1, 0, 0, 0), f"{info.filename}: timestamp not fixed")
 
     def test_builder_rejects_utf8_name_over_32_bytes_and_oversized_png(self):
         base_manifest = json.loads((PKG_DIR / "manifest.json").read_text(encoding="utf-8"))

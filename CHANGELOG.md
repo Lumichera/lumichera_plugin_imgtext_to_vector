@@ -11,6 +11,8 @@
 - Unregistration now uses `POST /appstore/expand/register/delete` with the frozen old snapshot, while registration remains `POST /appstore/expand/register`.
 - Removed the panel `/api/lumichera_service/{i}/cleanup-orphans` endpoint. Orphan snapshots are cleaned during explicit unregistration and shutdown, and a failed removal now reports `can_force` for explicit local record deletion.
 - Panel error messages and UI copy now describe removal as deleting the local record (with manual remote verification when forced).
+- `scripts/build_candidate.py` now emits the official `release-assets.json` filename (previously `candidate-release-assets.json`) to match the release asset name; `candidate-metadata.json` is local-only and no longer a release asset.
+- Registration packages are now byte-reproducible across platforms: text entries are forced to LF and ZIP entries use fixed POSIX metadata (`create_system=3`, `mode=0600`). A new `.gitattributes` pins line endings so Windows builds no longer produce digests that differ from Linux.
 
 ### Added
 
