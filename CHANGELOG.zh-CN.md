@@ -2,6 +2,13 @@
 
 [English](CHANGELOG.md)
 
+## 未发布（Unreleased）
+
+### 变更与修复
+
+- 将 `panel-config.example.json` 中的 `token` 默认置空（留空由面板自动生成 64 位随机十六进制 Token），并在 `panel/config.go` 的 `Config.Normalize()` 中显式拒绝 `REPLACE_WITH_64_HEX_RANDOM_TOKEN` 占位字符串（含大小写变体），避免误用公开占位凭据启动服务。
+- 完善根目录 [README.md](README.md)、[README.en.md](README.en.md) 部署教程，并同步更新 [models.example.json](models.example.json) 与 [src/DEPLOYMENT.md](src/DEPLOYMENT.md) / [src/DEPLOYMENT.en.md](src/DEPLOYMENT.en.md)（统一默认 `weight_file` 为 `pytorch_model.bin`、默认监听 `127.0.0.1`、补充 Windows PowerShell 命令写法与故障排查说明）。
+
 ## 1.0.1（已发布）
 
 > **发布说明**：`1.0.1` 是在 `1.0.0` 基础上的维护版本。宿主与真实模型验收的结论以 Release 说明和验收记录为准；在补充可复现证据前，不声明具体平台或宿主版本兼容范围。

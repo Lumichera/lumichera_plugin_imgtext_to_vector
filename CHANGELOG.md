@@ -2,6 +2,13 @@
 
 [简体中文](CHANGELOG.zh-CN.md)
 
+## Unreleased
+
+### Changed & Fixed
+
+- Emptied the default `token` in `panel-config.example.json` (the panel auto-generates a 64-hex random token when empty) and updated `Config.Normalize()` in `panel/config.go` to reject the `REPLACE_WITH_64_HEX_RANDOM_TOKEN` placeholder (case-insensitive) at startup.
+- Expanded the deployment guide in [README.md](README.md) and [README.en.md](README.en.md), and synchronized [models.example.json](models.example.json), [src/DEPLOYMENT.md](src/DEPLOYMENT.md), and [src/DEPLOYMENT.en.md](src/DEPLOYMENT.en.md) (aligned default `weight_file` to `pytorch_model.bin`, defaulted standalone `--host` to `127.0.0.1`, and added Windows PowerShell commands and troubleshooting notes).
+
 ## 1.0.1 (Released)
 
 > **Release notice**: `1.0.1` is a maintenance release on top of `1.0.0`. Host and real-model acceptance results follow the release notes and acceptance records; no specific platform or host version compatibility range is claimed until reproducible evidence is added.

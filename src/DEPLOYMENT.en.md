@@ -27,13 +27,15 @@ Create a controlled model root directory (for example, `./models/`) and the `mod
     {
       "name": "chinese-clip-vit-base-patch16",
       "local_dir": "chinese-clip-vit-base-patch16",
-      "weight_file": "model.safetensors",
+      "weight_file": "pytorch_model.bin",
       "model_weight_sha256": "<64 lowercase hexadecimal SHA-256 digits>",
       "model_version": "1.0.0"
     }
   ]
 }
 ```
+
+> `weight_file` must exactly match the single weights file present in `local_dir` (for example, `pytorch_model.bin` or `model.safetensors`).
 
 ### Choose and switch models in the management panel
 
@@ -67,6 +69,8 @@ Each digest applies only to its designated file.
 
 ### 4.1 Set up the Python environment (Python 3.10–3.13)
 
+> The commands below assume `src/` as the working directory (if running from the repository root, use `src/setup_env.py` and `src/bootstrap.py`).
+
 ```bash
 python setup_env.py --device auto
 python setup_env.py --check
@@ -76,9 +80,11 @@ python setup_env.py --check
 
 `--token` is required. The service exits immediately if the token is empty, except when using `--check-env`.
 
+**Linux / macOS (bash / zsh):**
+
 ```bash
 python bootstrap.py \
-  --host 0.0.0.0 \
+  --host 127.0.0.1 \
   --port 18080 \
   --token "<64-character random hexadecimal token>" \
   --models-config /path/to/models.json \
@@ -86,6 +92,19 @@ python bootstrap.py \
   --model-name chinese-clip-vit-base-patch16
 ```
 
+**Windows (PowerShell):**
+
+```powershell
+python bootstrap.py `
+  --host 127.0.0.1 `
+  --port 18080 `
+  --token "<64-character random hexadecimal token>" `
+  --models-config C:\path\to\models.json `
+  --auto-load `
+  --model-name chinese-clip-vit-base-patch16
+```
+
+- Change `--host` to `0.0.0.0` only when Lumichera needs to reach the service from another host, and ensure the token stays secret with proper firewall rules.
 - If the listening port is in use, startup exits and the service log identifies the conflicting address and port. On Windows, only one instance can bind each listening address and port.
 - If model loading fails, the HTTP process **keeps listening**. `/model/status` returns `status="failed"`, a stable `error_code`, and a sanitized `error`.
 - After fixing the model directory or `models.json`, call `POST /model/load` to recover to `ready` while keeping the process running.

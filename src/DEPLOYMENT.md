@@ -27,13 +27,15 @@
     {
       "name": "chinese-clip-vit-base-patch16",
       "local_dir": "chinese-clip-vit-base-patch16",
-      "weight_file": "model.safetensors",
+      "weight_file": "pytorch_model.bin",
       "model_weight_sha256": "<64 位小写十六进制 SHA-256>",
       "model_version": "1.0.0"
     }
   ]
 }
 ```
+
+> `weight_file` 需与 `local_dir` 中实际保留的唯一权重文件名完全一致（例如 `pytorch_model.bin` 或 `model.safetensors`）。
 
 ### 在管理面板选择和切换模型
 
@@ -67,6 +69,8 @@
 
 ### 4.1 准备 Python 运行环境（Python 3.10–3.13）
 
+> 以下命令默认在 `src/` 目录下执行（若在仓库根目录执行，请改用 `src/setup_env.py` 与 `src/bootstrap.py`）。
+
 ```bash
 python setup_env.py --device auto
 python setup_env.py --check
@@ -76,9 +80,11 @@ python setup_env.py --check
 
 `--token` 为必填项（空 Token 启动立即失败；仅 `--check-env` 例外）：
 
+**Linux / macOS（bash / zsh）：**
+
 ```bash
 python bootstrap.py \
-  --host 0.0.0.0 \
+  --host 127.0.0.1 \
   --port 18080 \
   --token "<64位随机十六进制Token>" \
   --models-config /path/to/models.json \
@@ -86,6 +92,19 @@ python bootstrap.py \
   --model-name chinese-clip-vit-base-patch16
 ```
 
+**Windows（PowerShell）：**
+
+```powershell
+python bootstrap.py `
+  --host 127.0.0.1 `
+  --port 18080 `
+  --token "<64位随机十六进制Token>" `
+  --models-config C:\path\to\models.json `
+  --auto-load `
+  --model-name chinese-clip-vit-base-patch16
+```
+
+- 仅当需要让其他主机上的 Lumichera 访问本服务时，才将 `--host` 改为 `0.0.0.0`，并确保 Token 保密且配置好防火墙规则。
 - 监听端口已被占用时，启动会退出，并在服务日志中显示冲突的地址和端口。Windows 上每个监听地址和端口只允许一个实例占用。
 - 模型加载失败时 HTTP 进程**保持监听**，`/model/status` 返回 `status="failed"`、稳定 `error_code` 和脱敏 `error`。
 - 修复模型目录或 `models.json` 后，可直接调用 `POST /model/load` 恢复为 `ready`，无需重启进程。

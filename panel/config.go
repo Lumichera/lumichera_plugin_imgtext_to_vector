@@ -274,6 +274,9 @@ func (c *Config) Normalize() error {
 		c.AdvertiseURL = norm
 	}
 	c.Token = strings.TrimSpace(c.Token)
+	if strings.EqualFold(c.Token, "REPLACE_WITH_64_HEX_RANDOM_TOKEN") {
+		return errors.New("token must not be the example placeholder; leave empty to auto-generate")
+	}
 	if c.Token == "" {
 		tok, err := GenerateToken()
 		if err != nil {

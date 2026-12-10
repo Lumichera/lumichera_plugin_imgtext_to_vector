@@ -4,7 +4,7 @@
   "service_host": "127.0.0.1",
   "service_port": 18080,
   "advertise_url": "http://127.0.0.1:18080",
-  "token": "REPLACE_WITH_64_HEX_RANDOM_TOKEN",
+  "token": "",
   "model_name": "chinese-clip-vit-base-patch16",
   "models_config": "models.json",
   "models_root": "",

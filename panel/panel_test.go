@@ -961,6 +961,29 @@ func TestConfigCurrentSchemaRoundTripAndExampleConfig(t *testing.T) {
 	}
 }
 
+func TestNormalizeRejectsPlaceholderToken(t *testing.T) {
+	for _, placeholder := range []string{
+		"REPLACE_WITH_64_HEX_RANDOM_TOKEN",
+		"replace_with_64_hex_random_token",
+	} {
+		cfg := DefaultConfig()
+		cfg.Token = placeholder
+		err := cfg.Normalize()
+		if err == nil || !strings.Contains(err.Error(), "token must not be the example placeholder") {
+			t.Fatalf("Normalize(%q) = %v, want placeholder rejection error", placeholder, err)
+		}
+
+		cfgPath := filepath.Join(t.TempDir(), "panel-config.json")
+		raw, _ := json.Marshal(cfg)
+		if writeErr := os.WriteFile(cfgPath, raw, 0600); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+		if _, openErr := OpenConfigStore(cfgPath); openErr == nil || !strings.Contains(openErr.Error(), "token must not be the example placeholder") {
+			t.Fatalf("OpenConfigStore(%q) = %v, want placeholder rejection error", placeholder, openErr)
+		}
+	}
+}
+
 func TestPanelModelAliases(t *testing.T) {
 	pkgDir := writeValidTestPackage(t, validExternalManifestJSON)
 	store, err := OpenConfigStore(filepath.Join(t.TempDir(), "panel-config.json"))

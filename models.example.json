@@ -4,7 +4,7 @@
     {
       "name": "chinese-clip-vit-base-patch16",
       "local_dir": "chinese-clip-vit-base-patch16",
-      "weight_file": "model.safetensors",
+      "weight_file": "pytorch_model.bin",
       "model_weight_sha256": "",
       "model_version": "1.0.0"
     }
